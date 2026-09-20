@@ -133,50 +133,12 @@ fn split_servers(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// 采集当前在用网卡的 DNS 配置
-pub fn capture() -> Result<DnsSnapshot, String> {
-    let out = temp_file("capture.json");
-    let _ = std::fs::remove_file(&out);
-    let out_literal = out.to_string_lossy().replace('\'', "''");
-
-    let script = format!(
-        r#"
-$ErrorActionPreference = 'Stop'
-$v4 = @{{}}
-Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' -ErrorAction SilentlyContinue | ForEach-Object {{
-  $v4[[int]$_.InterfaceIndex] = $_.DNSServerSearchOrder
-}}
-$v6 = @{{}}
-Get-DnsClientServerAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | ForEach-Object {{
-  $v6[[int]$_.InterfaceIndex] = @($_.ServerAddresses)
-}}
-# 只有存在 DNS 客户端配置对象的网卡才能被 Set-DnsClientServerAddress 修改。
-# 网桥、未取得 IP 的无线网卡虽然状态是 Up，却没有该对象，对它们设置会直接报错；
-# 若把这种报错算作失败，整次接管都会被回滚。
-$settable = @{{}}
-Get-DnsClientServerAddress -ErrorAction SilentlyContinue | ForEach-Object {{
-  $settable[[int]$_.InterfaceIndex] = $true
-}}
-$items = @()
-Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ $_.Status -eq 'Up' -and $_.ifType -ne 24 -and $settable.ContainsKey([int]$_.ifIndex) }} | ForEach-Object {{
-  $i = [int]$_.ifIndex
-  $raw = if ($v4.ContainsKey($i)) {{ $v4[$i] }} else {{ $null }}
-  $items += [pscustomobject]@{{
-    if_index = $i
-    alias    = [string]$_.Name
-    v4_auto  = ($null -eq $raw)
-    v4       = if ($null -eq $raw) {{ '' }} else {{ ($raw -join ',') }}
-    v6       = if ($v6.ContainsKey($i)) {{ ($v6[$i] -join ',') }} else {{ '' }}
-  }}
-}}
-@{{ adapters = @($items) }} | ConvertTo-Json -Compress -Depth 5 | Set-Content -Path '{out}' -Encoding UTF8
-"#,
-        out = out_literal
-    );
-
-    run_powershell(&script)?;
-    let value = read_json_file(&out)?;
-
+/// 解析 PowerShell 采集的网卡列表。
+///
+/// 网卡发现以 Win32_NetworkAdapterConfiguration 的 IPEnabled 为准；
+/// Get-NetAdapter 和 DnsClient 模块在精简系统或部分 Windows 版本中可能缺失，
+/// 不能把它们当成网卡存在的前置条件。
+fn parse_adapters(value: serde_json::Value) -> Result<Vec<AdapterDns>, String> {
     let raw_adapters = value
         .get("adapters")
         .cloned()
@@ -191,8 +153,9 @@ Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ $_.Status -eq 'Up
         let alias = item
             .get("alias")
             .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
+            .filter(|alias| !alias.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("接口 {}", if_index));
         let v4_auto = item
             .get("v4_auto")
             .and_then(|v| v.as_bool())
@@ -200,32 +163,116 @@ Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ $_.Status -eq 'Up
         let v4_raw = item.get("v4").and_then(|v| v.as_str()).unwrap_or_default();
         let v6_raw = item.get("v6").and_then(|v| v.as_str()).unwrap_or_default();
 
+        let configured_servers = split_servers(v4_raw);
         adapters.push(AdapterDns {
             if_index,
             alias,
             v4: if v4_auto {
                 None
             } else {
-                Some(split_servers(v4_raw))
+                Some(
+                    configured_servers
+                        .iter()
+                        .filter(|server| !server.contains(':'))
+                        .cloned()
+                        .collect(),
+                )
             },
             v6: split_servers(v6_raw),
         });
     }
 
-    // 残留接管必须先拦下来：此时网卡 DNS 已经是本机代理地址，
-    // 若继续接管，快照会把 127.0.0.1 记成「原始配置」并覆盖掉上一份待还原记录，
-    // 于是原始 DNS 彻底丢失，之后每次还原都只能还原成 127.0.0.1。
-    let residual: Vec<&str> = adapters
-        .iter()
-        .filter(|adapter| adapter.points_at_local_proxy())
-        .map(|adapter| adapter.alias.as_str())
-        .collect();
-    if !residual.is_empty() {
-        return Err(format!(
-            "网卡 {} 的 DNS 仍指向本机代理，说明上次接管没有还原；已中止本次接管，避免把 {} 当成原始配置存下来。请先还原这些网卡的 DNS（重启程序会自动重试）",
-            residual.join("、"),
-            LOCAL_V4
-        ));
+    Ok(adapters)
+}
+
+/// 把仍指向本机代理的网卡按「没有原始记录」处理，返回被处理的网卡名
+///
+/// 拓扑变更（例如移除 Hyper-V 虚拟网卡）会让 `127.0.0.1` 继承到新的物理网卡上，
+/// 而快照里记录的旧接口索引已经不存在，程序无法得知该网卡的真实原始 DNS。
+/// 此时若把本机代理地址原样存成「原始配置」，退出还原只会再把代理地址写回去。
+/// 因此剥离代理地址：还有其它服务器就保留，否则退回自动获取。
+fn normalize_residual(adapters: &mut [AdapterDns]) -> Vec<String> {
+    let mut normalized = Vec::new();
+
+    for adapter in adapters.iter_mut() {
+        if !adapter.points_at_local_proxy() {
+            continue;
+        }
+
+        normalized.push(adapter.alias.clone());
+
+        let remaining: Vec<String> = adapter
+            .v4
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|server| server != LOCAL_V4)
+            .collect();
+        adapter.v4 = if remaining.is_empty() {
+            None
+        } else {
+            Some(remaining)
+        };
+        adapter.v6.retain(|server| server != LOCAL_V6);
+    }
+
+    normalized
+}
+
+/// 采集当前在用网卡的 DNS 配置
+pub fn capture() -> Result<DnsSnapshot, String> {
+    let out = temp_file("capture.json");
+    let _ = std::fs::remove_file(&out);
+    let out_literal = out.to_string_lossy().replace('\'', "''");
+
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+# 只用 Win32_NetworkAdapterConfiguration 判断在用网卡：
+# - 不依赖 Get-NetAdapter / DnsClient 模块，兼容精简系统与旧版 Windows；
+# - 不再按 InterfaceIndex 与另一张 WMI 表关联，该字段在部分机器上为 NULL，
+#   一旦关联失败会把所有网卡一起筛掉，表现为「获取不到网卡」。
+# IPEnabled 只代表协议已启用，断开的 Wi-Fi/VPN 同样为 true；因此再用可路由
+# IPv4 或默认网关确认网卡确实在用，避免断开网卡残留的 127.0.0.1 阻断保存。
+$items = @()
+Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' -ErrorAction Stop | ForEach-Object {{
+  $i = [int]$_.InterfaceIndex
+  if ($i -le 0) {{ return }}
+  $ipv4 = @($_.IPAddress | Where-Object {{ $_ -match '^\d{{1,3}}(\.\d{{1,3}}){{3}}$' -and $_ -notlike '169.254.*' }})
+  $gateway = @($_.DefaultIPGateway | Where-Object {{ -not [string]::IsNullOrWhiteSpace([string]$_) }})
+  # 纯 IPv6 网络没有 IPv4 地址，此时按默认网关判断仍算在用。
+  if ($ipv4.Count -eq 0 -and $gateway.Count -eq 0) {{ return }}
+  $raw = $_.DNSServerSearchOrder
+  $alias = if ([string]::IsNullOrWhiteSpace([string]$_.Description)) {{ "接口 $i" }} else {{ [string]$_.Description }}
+  $items += [pscustomobject]@{{
+    if_index = $i
+    alias    = $alias
+    v4_auto  = ($null -eq $raw)
+    v4       = if ($null -eq $raw) {{ '' }} else {{ ($raw -join ',') }}
+    # WMI 的 DNSServerSearchOrder 同时包含 IPv4/IPv6；IPv6 配置只用于残留检测。
+    v6       = if ($null -eq $raw) {{ '' }} else {{ (@($raw | Where-Object {{ $_ -like '*:*' }}) -join ',') }}
+  }}
+}}
+@{{ adapters = @($items) }} | ConvertTo-Json -Compress -Depth 5 | Set-Content -Path '{out}' -Encoding UTF8
+"#,
+        out = out_literal
+    );
+
+    run_powershell(&script)?;
+    let value = read_json_file(&out)?;
+
+    let mut adapters = parse_adapters(value)?;
+
+    // 仍指向本机代理的网卡：走到这里说明内存与落盘都没有可用的还原记录
+    // （网卡被删除后重建、新网卡继承了旧地址等），已经拿不到真实的原始 DNS。
+    // 既不能把 127.0.0.1 当成原始值存下来，也不能把用户永久卡在无法接管的状态，
+    // 因此按「自动获取」记录，退出时重置为自动获取。
+    let inherited = normalize_residual(&mut adapters);
+    if !inherited.is_empty() {
+        warn!(
+            adapters = %inherited.join("、"),
+            "网卡 DNS 仍指向本机代理且没有可还原记录，已按自动获取处理"
+        );
     }
 
     info!(
@@ -259,11 +306,13 @@ $ErrorActionPreference = 'Continue'
 $plan = Get-Content -Raw -Encoding UTF8 '{plan}' | ConvertFrom-Json
 $ok = 0
 $fail = 0
+$skipped = @()
 $msgs = @()
 {body}
 @{{
   ok = $ok
   fail = $fail
+  skipped = @($skipped)
   messages = @($msgs)
 }} | ConvertTo-Json -Compress -Depth 4 | Set-Content -Path '{result}' -Encoding UTF8
 "#,
@@ -294,6 +343,23 @@ $msgs = @()
         .filter_map(|item| item.as_str().map(str::to_string))
         .collect();
 
+    // 已消失的网卡（索引对不上）只记录、不算失败：否则快照永远清不掉，接管被卡死
+    let skipped: Vec<String> = value
+        .get("skipped")
+        .cloned()
+        .map(as_array)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect();
+    if !skipped.is_empty() {
+        info!(
+            count = skipped.len(),
+            detail = %skipped.join(" ;; "),
+            "计划中的网卡已不存在，还原时已跳过"
+        );
+    }
+
     if fail > 0 || !messages.is_empty() {
         return Err(format!("{} 项操作失败: {}", fail, messages.join(" ;; ")));
     }
@@ -321,17 +387,16 @@ foreach ($i in @({indices})) {{
     Set-DnsClientServerAddress -InterfaceIndex ([int]$i) -ServerAddresses @('{v4}') -ErrorAction Stop
     $ok++
   }} catch {{
-    $fail++
-    $msgs += "IPv4 index ${{i}}: $($_.Exception.Message)"
-  }}
-}}
-foreach ($a in @($plan.adapters)) {{
-  $out = netsh interface ipv6 set dnsservers "$($a.alias)" static {v6} primary 2>&1
-  if ($LASTEXITCODE -ne 0) {{
-    $fail++
-    $msgs += "IPv6 $($a.alias): $out"
-  }} else {{
-    $ok++
+    # 旧版或精简 Windows 缺少 DnsClient 模块时，使用同一 WMI/CIM 接口回退。
+    $adapter = Get-CimInstance Win32_NetworkAdapterConfiguration -Filter "InterfaceIndex = $i" -ErrorAction SilentlyContinue
+    $result = if ($null -eq $adapter) {{ $null }} else {{
+      Invoke-CimMethod -InputObject $adapter -MethodName SetDNSServerSearchOrder -Arguments @{{ DNSServerSearchOrder = [string[]]@('{v4}', '{v6}') }} -ErrorAction SilentlyContinue
+    }}
+    if ($null -ne $result -and $result.ReturnValue -eq 0) {{ $ok++ }} else {{
+      $fail++
+      $code = if ($null -eq $result) {{ '未找到网卡' }} else {{ $result.ReturnValue }}
+      $msgs += ("index " + $i + ": " + $_.Exception.Message + "; WMI 返回 " + $code)
+    }}
   }}
 }}
 "#,
@@ -346,8 +411,18 @@ foreach ($a in @($plan.adapters)) {{
 /// 按快照还原各网卡 DNS
 pub fn restore(snapshot: &DnsSnapshot) -> Result<(), String> {
     let body = r#"
+# 网卡可能已被删除（例如移除了 Hyper-V 虚拟网卡）：跳过而不是算作失败，
+# 否则一个消失的索引会让整份快照永远清不掉，后续接管被永久阻断。
+$existing = @{}
+Get-CimInstance Win32_NetworkAdapterConfiguration -ErrorAction SilentlyContinue | ForEach-Object {
+  $existing[[int]$_.InterfaceIndex] = $true
+}
 foreach ($a in @($plan.adapters)) {
   $index = [int]$a.if_index
+  if (-not $existing.ContainsKey($index)) {
+    $skipped += "index $index ($($a.alias))"
+    continue
+  }
   try {
     if ($a.v4_auto) {
       Set-DnsClientServerAddress -InterfaceIndex $index -ResetServerAddresses -ErrorAction Stop
@@ -361,18 +436,25 @@ foreach ($a in @($plan.adapters)) {
     }
     $ok++
   } catch {
-    $fail++
-    $msgs += "IPv4 $($a.alias): $($_.Exception.Message)"
+    if ($a.v4_auto) {
+      $out = netsh interface ipv4 set dnsservers interface=$index source=dhcp 2>&1
+    } else {
+      $servers = @($a.v4 -split ',' | Where-Object { $_ -ne '' })
+      if ($servers.Count -eq 0) {
+        $out = netsh interface ipv4 set dnsservers interface=$index source=dhcp 2>&1
+      } else {
+        $out = netsh interface ipv4 set dnsservers interface=$index static $servers[0] primary 2>&1
+        for ($position = 1; $position -lt $servers.Count -and $LASTEXITCODE -eq 0; $position++) {
+          $out += netsh interface ipv4 add dnsservers interface=$index address=$servers[$position] index=($position + 1) 2>&1
+        }
+      }
+    }
+    if ($LASTEXITCODE -eq 0) { $ok++ } else {
+      $fail++
+      $msgs += "IPv4 $($a.if_index): $($_.Exception.Message); netsh: $out"
+    }
   }
 
-  # IPv6 统一交回自动获取：本机上各网卡的 IPv6 DNS 都来自 DHCP/RA
-  $out = netsh interface ipv6 set dnsservers "$($a.alias)" source=dhcp 2>&1
-  if ($LASTEXITCODE -ne 0) {
-    $fail++
-    $msgs += "IPv6 $($a.alias): $out"
-  } else {
-    $ok++
-  }
 }
 "#;
 
@@ -467,6 +549,157 @@ mod tests {
             vec!["223.5.5.5".to_string(), "202.103.224.68".to_string()]
         );
         assert_eq!(split_servers(" , "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wmi_only_adapter_is_available_for_takeover() {
+        // 精简 Windows 可能没有 Get-NetAdapter/DnsClient 的完整输出；只要 WMI
+        // 报告 IPEnabled，仍必须保留该网卡以便 DNS 接管。
+        let adapters = parse_adapters(serde_json::json!({
+            "adapters": [{
+                "if_index": 12,
+                "alias": "Realtek PCIe GbE Family Controller",
+                "v4_auto": false,
+                "v4": "192.168.1.1,2606:4700:4700::1111",
+                "v6": "2606:4700:4700::1111"
+            }]
+        }))
+        .expect("仅有 WMI 字段的网卡应可解析");
+
+        assert_eq!(adapters.len(), 1);
+        assert_eq!(adapters[0].if_index, 12);
+        assert_eq!(adapters[0].v4, Some(vec!["192.168.1.1".to_string()]));
+        assert_eq!(adapters[0].v6, vec!["2606:4700:4700::1111".to_string()]);
+    }
+
+    #[test]
+    fn missing_adapter_name_uses_interface_index() {
+        let adapters = parse_adapters(serde_json::json!({
+            "adapters": [{ "if_index": 7, "v4_auto": true, "v4": "", "v6": "" }]
+        }))
+        .expect("缺少别名不应妨碍网卡发现");
+
+        assert_eq!(adapters[0].alias, "接口 7");
+        assert_eq!(adapters[0].v4, None);
+    }
+
+    #[test]
+    fn takeover_script_only_requires_ipv4_dns_cmdlet() {
+        // 部分 Windows 的 DnsClient 模块没有 AddressFamily 参数；IPv6 设置失败
+        // 不能阻止 IPv4 DNS 接管，否则主网卡会被回滚到原始 DNS。
+        let source = include_str!("system_dns.rs");
+        let takeover = source
+            .split("/// 按快照还原各网卡 DNS")
+            .next()
+            .expect("应包含接管逻辑");
+        assert!(!takeover.contains("-AddressFamily IPv6"));
+    }
+
+    #[test]
+    fn capture_script_uses_only_adapter_configuration() {
+        // Win32_NetworkAdapter.InterfaceIndex 在部分机器上为 NULL，用它过滤会把
+        // 所有网卡一起筛掉，表现为「获取不到网卡」；采集只能看配置表自身字段。
+        let source = include_str!("system_dns.rs");
+        let capture = source
+            .split("/// 执行一份计划脚本")
+            .next()
+            .expect("应包含采集逻辑");
+        assert!(
+            !capture.contains("NetConnectionStatus"),
+            "不得依赖 Win32_NetworkAdapter 的链接状态字段"
+        );
+        assert!(capture.contains("Get-CimInstance Win32_NetworkAdapterConfiguration"));
+    }
+
+    #[test]
+    fn capture_script_keeps_only_adapters_actually_in_use() {
+        // 断开的 Wi-Fi/VPN 常仍为 IPEnabled，甚至保留上次写入的 127.0.0.1。
+        // 用可路由 IPv4 或默认网关确认在用，排除这类网卡。
+        let source = include_str!("system_dns.rs");
+        let capture = source
+            .split("/// 执行一份计划脚本")
+            .next()
+            .expect("应包含采集逻辑");
+        assert!(capture.contains("169.254."), "应排除 APIPA 自动专用地址");
+        assert!(
+            capture.contains("DefaultIPGateway"),
+            "纯 IPv6 网络需按默认网关判断在用"
+        );
+    }
+
+    #[test]
+    fn capture_script_never_hard_blocks_on_residual_proxy_dns() {
+        // 移除 Hyper-V 虚拟网卡后 127.0.0.1 会被继承到物理网卡，且快照里
+        // 记录的旧索引已不存在；此时再硬阻断会让用户永远无法接管。
+        let source = include_str!("system_dns.rs");
+        let capture = source
+            .split("/// 执行一份计划脚本")
+            .next()
+            .expect("应包含采集逻辑");
+        assert!(
+            !capture.contains("已中止本次接管"),
+            "残留代理地址不应再阻断接管，应退回自动获取"
+        );
+    }
+
+    /// 没有可还原记录时，代理地址必须被剥离，不能当成原始配置存下来
+    #[test]
+    fn residual_proxy_dns_without_record_falls_back_to_automatic() {
+        let mut adapters = vec![
+            AdapterDns {
+                if_index: 31,
+                alias: "RZ608 Wi-Fi 6E 80MHz".to_string(),
+                v4: Some(vec!["127.0.0.1".to_string()]),
+                v6: Vec::new(),
+            },
+            AdapterDns {
+                if_index: 4,
+                alias: "以太网 2".to_string(),
+                v4: Some(vec!["10.99.0.1".to_string()]),
+                v6: Vec::new(),
+            },
+        ];
+
+        let normalized = normalize_residual(&mut adapters);
+
+        assert_eq!(normalized, vec!["RZ608 Wi-Fi 6E 80MHz".to_string()]);
+        assert_eq!(
+            adapters[0].v4, None,
+            "拿不到原始配置时必须退回自动获取，绝不能把 127.0.0.1 存成原始值"
+        );
+        assert_eq!(
+            adapters[1].v4,
+            Some(vec!["10.99.0.1".to_string()]),
+            "正常网卡不受影响"
+        );
+    }
+
+    /// 混入代理地址时保留其余服务器，只剔掉本机代理
+    #[test]
+    fn residual_mixed_servers_keep_non_proxy_entries() {
+        let mut adapters = vec![AdapterDns {
+            if_index: 31,
+            alias: "WLAN".to_string(),
+            v4: Some(vec!["223.5.5.5".to_string(), "127.0.0.1".to_string()]),
+            v6: vec!["::1".to_string(), "fec0:0:0:ffff::1".to_string()],
+        }];
+
+        normalize_residual(&mut adapters);
+
+        assert_eq!(adapters[0].v4, Some(vec!["223.5.5.5".to_string()]));
+        assert_eq!(adapters[0].v6, vec!["fec0:0:0:ffff::1".to_string()]);
+    }
+
+    /// 网卡被删除（拓扑变更）不能让整份快照永远还原不了
+    #[test]
+    fn restore_skips_adapters_that_no_longer_exist() {
+        let source = include_str!("system_dns.rs");
+        let restore = source
+            .split("/// 按快照还原各网卡 DNS")
+            .nth(1)
+            .expect("应包含还原逻辑");
+        assert!(restore.contains("$existing.ContainsKey($index)"));
+        assert!(restore.contains("$skipped +="), "跳过的网卡应单独记录");
     }
 
     /// 摘要要区分「静态配置」与「自动获取」，否则还原错误无从察觉

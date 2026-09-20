@@ -230,8 +230,10 @@ async fn stop_server(state: State<'_, AppState>) -> Result<(), String> {
 #[derive(serde::Serialize)]
 struct DnsTakeoverStatus {
     active: bool,
-    /// 接管前的原始配置摘要
+    /// 接管前的原始配置摘要，兼容旧版界面。
     detail: String,
+    /// 接管快照中的网卡，供界面逐项展示。
+    adapters: Vec<system_dns::AdapterDns>,
     /// 配置项：启动服务时是否自动接管
     enabled: bool,
 }
@@ -243,6 +245,10 @@ async fn get_dns_takeover_status(state: State<'_, AppState>) -> Result<DnsTakeov
     Ok(DnsTakeoverStatus {
         active: guard.is_some(),
         detail: guard.as_ref().map(DnsSnapshot::summary).unwrap_or_default(),
+        adapters: guard
+            .as_ref()
+            .map(|snapshot| snapshot.adapters.clone())
+            .unwrap_or_default(),
         enabled,
     })
 }

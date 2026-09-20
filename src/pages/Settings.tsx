@@ -379,26 +379,50 @@ export default function Settings() {
               </div>
             </label>
 
-            <div className="flex items-center justify-between gap-3 pl-7">
-              <div className="text-xs">
-                {takeover?.active ? (
-                  <span className="text-green-600 dark:text-green-400">
-                    ● 已接管
-                    {takeover.detail && (
-                      <span className="text-muted-foreground"> — 原配置：{takeover.detail}</span>
-                    )}
-                  </span>
-                ) : (
-                  <span className="text-muted-foreground">○ 未接管（系统仍用原有 DNS）</span>
-                )}
+            <div className="pl-7 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="text-xs">
+                  {takeover?.active ? (
+                    <span className="text-green-600 dark:text-green-400">● 已接管</span>
+                  ) : (
+                    <span className="text-muted-foreground">○ 未接管（系统仍用原有 DNS）</span>
+                  )}
+                </div>
+                <button
+                  onClick={handleRestoreSystemDns}
+                  disabled={restoring || !takeover?.active}
+                  className="shrink-0 px-3 py-1.5 text-xs border rounded-lg hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  {restoring ? "还原中..." : "立即还原系统 DNS"}
+                </button>
               </div>
-              <button
-                onClick={handleRestoreSystemDns}
-                disabled={restoring || !takeover?.active}
-                className="shrink-0 px-3 py-1.5 text-xs border rounded-lg hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed"
-              >
-                {restoring ? "还原中..." : "立即还原系统 DNS"}
-              </button>
+
+              {takeover?.active && takeover.adapters.length > 0 && (
+                <div className="overflow-x-auto border rounded-md">
+                  <table className="w-full min-w-[620px] text-xs">
+                    <thead className="bg-muted/50 text-muted-foreground">
+                      <tr>
+                        <th className="px-3 py-2 text-left font-medium">网卡</th>
+                        <th className="px-3 py-2 text-left font-medium">接口索引</th>
+                        <th className="px-3 py-2 text-left font-medium">接管前 IPv4 DNS</th>
+                        <th className="px-3 py-2 text-left font-medium">当前状态</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y">
+                      {takeover.adapters.map((adapter) => (
+                        <tr key={adapter.if_index}>
+                          <td className="px-3 py-2 font-medium">{adapter.alias}</td>
+                          <td className="px-3 py-2 font-mono text-muted-foreground">{adapter.if_index}</td>
+                          <td className="px-3 py-2 text-muted-foreground">
+                            {adapter.v4?.length ? adapter.v4.join(", ") : "自动获取"}
+                          </td>
+                          <td className="px-3 py-2 text-green-600 dark:text-green-400">已指向 127.0.0.1</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           </div>
 

@@ -183,11 +183,24 @@ export interface MemoryInfo {
   virtual_memory_mb: number;
 }
 
+export interface DnsTakeoverAdapter {
+  /** Windows 接口索引，可与系统网络设置对应 */
+  if_index: number;
+  /** Windows 网卡描述 */
+  alias: string;
+  /** 接管前的 IPv4 DNS；null 表示自动获取 */
+  v4: string[] | null;
+  /** 接管前的 IPv6 DNS，仅供记录 */
+  v6: string[];
+}
+
 export interface DnsTakeoverStatus {
   /** 当前是否已接管系统 DNS */
   active: boolean;
-  /** 接管前各网卡的原始配置摘要 */
+  /** 接管前各网卡的原始配置摘要，兼容旧状态 */
   detail: string;
+  /** 已纳入本次接管的网卡快照 */
+  adapters: DnsTakeoverAdapter[];
   /** 配置项：启动服务时是否自动接管 */
   enabled: boolean;
 }
