@@ -500,11 +500,23 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+const RELEASE_CACHE_TTL_SECS: u64 = 60 * 60;
+
 #[tauri::command]
 async fn check_update() -> Result<UpdateInfo, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let cache_path = release_cache_path();
+    if let Some((fetched_at, release)) = read_release_cache(&cache_path) {
+        if fetched_at
+            .elapsed()
+            .map(|age| age.as_secs() < RELEASE_CACHE_TTL_SECS)
+            .unwrap_or(false)
+        {
+            return build_update_info(&current_version, &release);
+        }
+    }
 
-    // 调用 GitHub API 获取最新 release（支持系统代理）
+    // 请求 GitHub API 最新发布页（支持系统代理）
     let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .user_agent("dns-proxy")
@@ -526,70 +538,84 @@ async fn check_update() -> Result<UpdateInfo, String> {
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
 
-    let url = "https://api.github.com/repos/PVPWHGAMES/dns-proxy/releases/latest";
     let response = client
-        .get(url)
+        .get("https://api.github.com/repos/PVPWHGAMES/dns-proxy/releases/latest")
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .await
         .map_err(|e| format!("请求 GitHub API 失败，请检查网络连接或代理设置: {}", e))?;
-
     if !response.status().is_success() {
-        let status = response.status();
-        let message = response.text().await.unwrap_or_default().trim().to_string();
-        let detail = if message.is_empty() {
-            status.to_string()
-        } else {
-            format!("{} {}", status, message)
-        };
-        return Err(format!("GitHub API 返回错误: {}", detail));
+        return Err(format!("GitHub API 返回错误: {}", response.status()));
     }
-
     let release: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| format!("解析响应失败: {}", e))?;
+        .map_err(|e| format!("解析 GitHub 响应失败: {}", e))?;
+    write_release_cache(&cache_path, &release);
+    build_update_info(&current_version, &release)
+}
 
+fn release_cache_path() -> std::path::PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("dns-proxy")
+        .join("github-release-latest.json")
+}
+
+fn read_release_cache(
+    path: &std::path::Path,
+) -> Option<(std::time::SystemTime, serde_json::Value)> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let release = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    Some((modified, release))
+}
+
+fn write_release_cache(path: &std::path::Path, release: &serde_json::Value) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(content) = serde_json::to_string(release) {
+        let _ = std::fs::write(path, content);
+    }
+}
+
+fn build_update_info(
+    current_version: &str,
+    release: &serde_json::Value,
+) -> Result<UpdateInfo, String> {
     let latest_version = release["tag_name"]
         .as_str()
-        .unwrap_or("v0.0.0")
+        .ok_or_else(|| "GitHub 响应缺少 tag_name".to_string())?
         .trim_start_matches('v')
         .to_string();
-
-    let release_url = release["html_url"].as_str().unwrap_or("").to_string();
-
+    let release_url = release["html_url"].as_str().unwrap_or_default().to_string();
     let release_notes = release["body"].as_str().unwrap_or("无更新说明").to_string();
-
-    let published_at = release["published_at"].as_str().unwrap_or("").to_string();
-
-    // 从资产列表中提取安装包下载地址和 SHA256 校验值
-    let mut installer_url = String::new();
-    let mut installer_sha256 = String::new();
-    if let Some(assets) = release["assets"].as_array() {
-        for asset in assets {
-            let name = asset["name"].as_str().unwrap_or("");
-            if name.to_ascii_lowercase().ends_with(".exe") {
-                installer_url = asset["browser_download_url"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
-                installer_sha256 = asset["digest"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim_start_matches("sha256:")
-                    .to_string();
-                break;
-            }
-        }
-    }
-
-    // 比较版本号
-    let has_update = compare_versions(&current_version, &latest_version);
+    let published_at = release["published_at"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let asset = release["assets"].as_array().and_then(|assets| {
+        assets.iter().find(|asset| {
+            asset["name"]
+                .as_str()
+                .map(|name| name.to_ascii_lowercase().ends_with(".exe"))
+                .unwrap_or(false)
+        })
+    });
+    let installer_url = asset
+        .and_then(|a| a["browser_download_url"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    let installer_sha256 = asset
+        .and_then(|a| a["digest"].as_str())
+        .unwrap_or_default()
+        .trim_start_matches("sha256:")
+        .to_string();
 
     Ok(UpdateInfo {
-        has_update,
-        current_version,
+        has_update: compare_versions(current_version, &latest_version),
+        current_version: current_version.to_string(),
         latest_version,
         release_url,
         release_notes,
@@ -619,6 +645,43 @@ fn compare_versions(current: &str, latest: &str) -> bool {
     }
 
     false
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::build_update_info;
+    use serde_json::json;
+
+    #[test]
+    fn parses_release_fields_and_exe_asset_from_api_response() {
+        let release = json!({
+            "tag_name": "v1.2.3",
+            "html_url": "https://github.com/PVPWHGAMES/dns-proxy/releases/tag/v1.2.3",
+            "body": "修复 DNS 缓存问题",
+            "published_at": "2026-01-01T00:00:00Z",
+            "assets": [{
+                "name": "DNS Proxy_1.2.3_x64-setup.exe",
+                "browser_download_url": "https://github.com/PVPWHGAMES/dns-proxy/releases/download/v1.2.3/setup.exe",
+                "digest": "sha256:abc123"
+            }]
+        });
+
+        let info = build_update_info("1.2.2", &release).expect("应解析发布信息");
+        assert!(info.has_update);
+        assert_eq!(info.latest_version, "1.2.3");
+        assert_eq!(info.release_notes, "修复 DNS 缓存问题");
+        assert_eq!(
+            info.installer_url,
+            "https://github.com/PVPWHGAMES/dns-proxy/releases/download/v1.2.3/setup.exe"
+        );
+        assert_eq!(info.installer_sha256, "abc123");
+    }
+
+    #[test]
+    fn rejects_release_without_tag_name() {
+        let release = json!({"html_url": "https://github.com/example"});
+        assert!(build_update_info("1.2.2", &release).is_err());
+    }
 }
 
 /// 下载安装包、校验 SHA256，校验通过后启动 NSIS 安装器并退出当前程序

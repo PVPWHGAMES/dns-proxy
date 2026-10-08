@@ -452,12 +452,22 @@ export default function Dashboard() {
         <ChartPanel title="响应延迟分布" icon={Zap} hint="仅上游成功响应 · 重点 40-120ms">
           {hasLatencyData ? (
             <ResponsiveContainer width="100%" height={CHART_HEIGHT}>
-              <BarChart data={latencyDist}>
+              {/* 顶部留白：柱顶数字画在绘图区外沿，不留白会被裁掉 */}
+              <BarChart data={latencyDist} margin={{ top: 12 }}>
                 <CartesianGrid strokeDasharray="3 3" className="opacity-30" />
                 <XAxis dataKey="range" tick={{ fontSize: 10 }} />
                 <YAxis tick={{ fontSize: 11 }} allowDecimals={false} width={32} />
-                <Tooltip contentStyle={TOOLTIP_STYLE} />
-                <Bar dataKey="count" fill="#f59e0b" radius={[4, 4, 0, 0]} name="查询次数" />
+                {/*
+                  与热门域名图一致：不挂 Tooltip（悬停提示会被柱体遮挡），
+                  改为把次数标在柱顶，信息常显、不依赖悬停。
+                */}
+                <Bar dataKey="count" fill="#f59e0b" radius={[4, 4, 0, 0]}>
+                  <LabelList
+                    dataKey="count"
+                    position="top"
+                    style={{ fontSize: 10, fill: "currentColor" }}
+                  />
+                </Bar>
               </BarChart>
             </ResponsiveContainer>
           ) : (
