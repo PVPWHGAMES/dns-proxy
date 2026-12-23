@@ -1,12 +1,10 @@
-use crate::config::{
-    AppConfig, DnsProtocol, DnsStrategy, RuleAction, RuleType, Subscription, SubscriptionType,
-};
+use crate::config::{AppConfig, DnsProtocol, DnsStrategy};
 use crate::dns::cache::{effective_cache_ttl, DnsCache};
 use crate::dns::ecs;
 use crate::dns::pool::DnsConnectionPool;
-use crate::dns::DnsQueryLog;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use crate::dns::{ClientProtocol, DnsQueryLog};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
@@ -15,13 +13,6 @@ use trust_dns_client::op::Message;
 use trust_dns_client::rr::{RData, Record, RecordType};
 use trust_dns_proto::op::{Edns, MessageType, ResponseCode};
 use trust_dns_proto::serialize::binary::{BinDecodable, BinEncodable};
-
-/// 是否启用 GeoSite 域名路由
-///
-/// 开关定义在 `config` 里（它是产品级决定，同时要驱动配置清理），这里只做转发引用。
-/// 停用不只是省内存：命中 proxy 列表的域名会被判为「代理请求」，从而**跳过缓存与
-/// 请求合并**、每次都问上游；上游分组为空时又回退到默认策略，等于白白浪费了缓存。
-const GEOSITE_ROUTING_ENABLED: bool = crate::config::GEOSITE_ROUTING_ENABLED;
 
 /// 查询日志保留上限，超出后丢弃最旧记录
 ///
@@ -110,13 +101,11 @@ fn prepare_upstream_query(query_bytes: &[u8]) -> Vec<u8> {
 pub struct DnsHandler {
     config: Arc<Mutex<AppConfig>>,
     cache: Arc<DnsCache>,
-    logs: Arc<Mutex<Vec<DnsQueryLog>>>,
+    logs: Arc<Mutex<VecDeque<DnsQueryLog>>>,
     stats: Arc<Mutex<QueryStats>>,
     log_id_counter: Arc<Mutex<u64>>,
     strategy_index: Arc<Mutex<usize>>,
     http_client: Arc<reqwest::Client>,
-    blocklist: Arc<Mutex<HashSet<String>>>, // 黑名单域名集合
-    geosite_map: Arc<Mutex<HashMap<String, String>>>, // 域名 -> 目标分组
     server_latency: Arc<Mutex<HashMap<String, ServerLatency>>>, // 服务器延迟统计
     public_ip: Arc<Mutex<Option<IpAddr>>>,  // 自动获取的公网 IP
     public_ip_last_update: Arc<Mutex<Option<Instant>>>, // 上次更新时间
@@ -328,9 +317,6 @@ impl DnsHandler {
 
         let http_client = http_client_builder.build().unwrap_or_default();
 
-        let blocklist = Arc::new(Mutex::new(HashSet::new()));
-        let geosite_map = Arc::new(Mutex::new(HashMap::new()));
-
         let server_latency = Arc::new(Mutex::new(HashMap::new()));
         let public_ip = Arc::new(Mutex::new(None));
         let public_ip_last_update = Arc::new(Mutex::new(None));
@@ -345,17 +331,14 @@ impl DnsHandler {
             Duration::from_secs(120), // 空闲连接 120 秒过期
         ));
 
-        // 加载已有的订阅规则
-        let handler = Self {
+        Self {
             config,
             cache,
-            logs: Arc::new(Mutex::new(Vec::new())),
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_ENTRIES))),
             stats: Arc::new(Mutex::new(QueryStats::default())),
             log_id_counter: Arc::new(Mutex::new(1)),
             strategy_index: Arc::new(Mutex::new(0)),
             http_client: Arc::new(http_client),
-            blocklist,
-            geosite_map,
             server_latency,
             public_ip,
             public_ip_last_update,
@@ -363,55 +346,7 @@ impl DnsHandler {
             pool,
             pending_queries: Arc::new(AsyncMutex::new(HashMap::new())),
             warned_messages: Arc::new(Mutex::new(HashSet::new())),
-        };
-
-        // 初始化黑名单和域名路由：直接借用已持有的共享配置，不再克隆订阅规则
-        {
-            let guard = handler
-                .config
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            handler.init_blocklist(&guard.subscriptions);
-            handler.init_geosite(&guard.subscriptions);
         }
-
-        handler
-    }
-
-    // 初始化黑名单
-    fn init_blocklist(&self, subscriptions: &[Subscription]) {
-        let mut blocklist = self.blocklist.lock().unwrap();
-        for sub in subscriptions {
-            if sub.enabled && sub.sub_type == SubscriptionType::Blocklist {
-                for rule in &sub.rules {
-                    blocklist.insert(rule.clone());
-                }
-            }
-        }
-        info!("已加载 {} 条黑名单规则", blocklist.len());
-    }
-
-    // 初始化域名路由表
-    fn init_geosite(&self, subscriptions: &[Subscription]) {
-        let mut map = self.geosite_map.lock().unwrap();
-        // 先清空：停用期间不能让上一次运行残留的规则继续影响判断
-        map.clear();
-
-        if !GEOSITE_ROUTING_ENABLED {
-            info!("域名路由规则已停用，全部走直连");
-            return;
-        }
-
-        for sub in subscriptions {
-            if sub.enabled && sub.sub_type == SubscriptionType::Geosite {
-                if let Some(ref group) = sub.target_group {
-                    for rule in &sub.rules {
-                        map.insert(rule.clone(), group.clone());
-                    }
-                }
-            }
-        }
-        info!("已加载 {} 条域名路由规则", map.len());
     }
 
     // 更新服务器延迟统计
@@ -445,120 +380,16 @@ impl DnsHandler {
         })
     }
 
-    // 更新订阅
-    pub async fn update_subscriptions(&self) {
-        // 先获取需要更新的订阅URL
-        let enabled_subs: Vec<(String, String)> = {
-            let config = self.config.lock().unwrap();
-            config
-                .subscriptions
-                .iter()
-                .filter(|s| s.enabled)
-                // 路由停用时不再下载 geosite 列表：十几万条规则既不参与匹配，
-                // 每次拉取还要重写整份配置，纯属浪费
-                .filter(|s| GEOSITE_ROUTING_ENABLED || s.sub_type != SubscriptionType::Geosite)
-                .map(|s| (s.name.clone(), s.url.clone()))
-                .collect()
-        };
-
-        // 获取每个订阅的规则
-        let mut results: Vec<(String, Vec<String>)> = Vec::new();
-        for (name, url) in enabled_subs {
-            match self.fetch_subscription(&url).await {
-                Ok(rules) => {
-                    info!("更新订阅 {}: {} 条规则", name, rules.len());
-                    results.push((name, rules));
-                }
-                Err(e) => {
-                    warn!("更新订阅 {} 失败: {}", name, e);
-                }
-            }
-        }
-
-        // 更新配置
-        let mut config = self.config.lock().unwrap();
-        for (name, rules) in results {
-            if let Some(sub) = config.subscriptions.iter_mut().find(|s| s.name == name) {
-                sub.rules = rules;
-                sub.last_updated =
-                    Some(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
-            }
-        }
-
-        // 保存配置
-        if let Err(e) = config.save() {
-            warn!("保存配置失败: {}", e);
-        }
-
-        // 重新加载黑名单和域名路由
-        self.init_blocklist(&config.subscriptions);
-        self.init_geosite(&config.subscriptions);
-    }
-
-    // 获取订阅内容
-    async fn fetch_subscription(&self, url: &str) -> anyhow::Result<Vec<String>> {
-        let response = self.http_client.get(url).send().await?;
-        let text = response.text().await?;
-
-        let rules: Vec<String> = text
-            .lines()
-            .map(|line| line.trim())
-            .filter(|line| {
-                // 过滤注释和空行
-                !line.is_empty()
-                    && !line.starts_with('#')
-                    && !line.starts_with('!')
-                    && !line.starts_with('[')
-                    && !line.starts_with("//")
-            })
-            .filter_map(|line| {
-                // 解析hosts格式: 0.0.0.0 domain.com 或 127.0.0.1 domain.com
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    let first = parts[0];
-                    if first == "0.0.0.0" || first == "127.0.0.1" || first == "::1" || first == "::"
-                    {
-                        let domain = parts[1].to_lowercase().trim_end_matches('.').to_string();
-                        if !domain.is_empty() && domain.contains('.') && !domain.starts_with('#') {
-                            return Some(domain);
-                        }
-                    }
-                }
-
-                // 检查是否是纯域名格式 (AdGuard格式: ||domain.com^)
-                let line = line.trim();
-                if line.starts_with("||") && line.ends_with('^') {
-                    let domain = line[2..line.len() - 1].to_lowercase();
-                    if domain.contains('.') {
-                        return Some(domain);
-                    }
-                }
-
-                // 检查是否是纯域名格式
-                if line.contains('.') && !line.contains(' ') && !line.contains('/') {
-                    let domain = line.to_lowercase().trim_end_matches('.').to_string();
-                    if !domain.is_empty() && !domain.starts_with('#') {
-                        return Some(domain);
-                    }
-                }
-
-                None
-            })
-            .collect();
-
-        Ok(rules)
-    }
-
     /// 处理一条 DNS 查询
     ///
     /// 所有回包（缓存命中、请求合并、上游转发、本地拦截）都经过
     /// `normalize_response_for_client`，保证事务 ID 与 EDNS0 形态对得上客户端。
-    pub async fn handle_query(&self, query_bytes: &[u8]) -> Option<Vec<u8>> {
-        let response = self.handle_query_inner(query_bytes).await?;
+    pub async fn handle_query(&self, query_bytes: &[u8], client_protocol: ClientProtocol) -> Option<Vec<u8>> {
+        let response = self.handle_query_inner(query_bytes, client_protocol).await?;
         Some(normalize_response_for_client(query_bytes, response))
     }
 
-    async fn handle_query_inner(&self, query_bytes: &[u8]) -> Option<Vec<u8>> {
+    async fn handle_query_inner(&self, query_bytes: &[u8], client_protocol: ClientProtocol) -> Option<Vec<u8>> {
         let start = Instant::now();
 
         let query = match Message::from_bytes(query_bytes) {
@@ -584,70 +415,18 @@ impl DnsHandler {
         // 检查阻止IPv6
         {
             let config = self.config.lock().unwrap();
-            if config.proxy.block_ipv6 && query_type == RecordType::AAAA {
-                self.record_blocked(&query_name, "AAAA", "-", start);
+            if query_type == RecordType::AAAA
+                && (config.proxy.block_ipv6 || config.proxy.ipv4_only_domains.contains(&query_name))
+            {
+                self.record_blocked(client_protocol, &query_name, "AAAA", "-", start);
                 // 回 NODATA 而非黑洞地址：客户端看到「没有 AAAA 记录」会立刻改用 IPv4
                 return Some(self.create_nodata_response(&query));
             }
         }
 
-        // ① 自定义规则（最高优先级，覆盖一切订阅）
-        let rule_result = self.check_rules(&query_name);
-        let is_whitelisted = rule_result
-            .as_ref()
-            .map_or(false, |(action, _, _)| *action == RuleAction::Allow);
-        let mut forward_group: Option<String> = match rule_result {
-            Some((RuleAction::Allow, _, _)) => {
-                // 白名单规则，跳过黑名单检查，直接放行
-                debug!("白名单放行: {}", query_name);
-                None
-            }
-            Some((RuleAction::Block, _, _)) | Some((RuleAction::BlockNull, _, _)) => {
-                self.record_blocked(&query_name, &format!("{:?}", query_type), "rule", start);
-                return Some(self.create_blocked_response(&query));
-            }
-            Some((RuleAction::BlockNxdomain, _, _)) => {
-                self.record_blocked(
-                    &query_name,
-                    &format!("{:?}", query_type),
-                    "rule:nxdomain",
-                    start,
-                );
-                return Some(self.create_nxdomain_response(&query));
-            }
-            Some((RuleAction::Forward, _, ref target)) => target.clone(),
-            _ => None,
-        };
-
-        // ② 黑名单订阅（自定义规则未命中或为白名单时跳过）
-        if !is_whitelisted && forward_group.is_none() && self.is_blocked(&query_name) {
-            self.record_blocked(
-                &query_name,
-                &format!("{:?}", query_type),
-                "blocklist",
-                start,
-            );
-            return Some(self.create_blocked_response(&query));
-        }
-
-        // 自定义规则未指定分组时，检查 geosite 域名路由
-        if forward_group.is_none() {
-            forward_group = self.check_geosite(&query_name);
-        }
-
-        // 仍未命中时，使用默认分组
-        if forward_group.is_none() {
-            let default_group = self.config.lock().unwrap().proxy.default_group.clone();
-            if !default_group.is_empty() {
-                forward_group = Some(default_group);
-            }
-        }
-
-        let is_proxy_request = forward_group.as_deref() == Some("proxy");
         let cache_key = format!("{}:{:?}", query_name, query_type);
 
-        // 代理请求交给代理软件每次重新解析，不读取缓存
-        if !is_proxy_request {
+        {
             if let Some(cached) = self.cache.get(&cache_key) {
                 // 缓存命中也要记录真实目标 IP，便于日志直接看出访问去向
                 let cached_ip = cached
@@ -658,13 +437,13 @@ impl DnsHandler {
                             .and_then(|d| d.to_string().split_whitespace().last().map(String::from))
                     })
                     .unwrap_or_else(|| "cached".to_string());
-                self.record_cached(&query_name, &format!("{:?}", query_type), &cached_ip, start);
+                self.record_cached(client_protocol, &query_name, &format!("{:?}", query_type), &cached_ip, start);
                 return cached.to_bytes().ok();
             }
         }
 
-        // 直连请求合并并发查询，代理请求每次都交给代理软件
-        if !is_proxy_request {
+        // 合并并发查询。
+        {
             let mut pending = self.pending_queries.lock().await;
             // 顺便清理过期条目（超过 10 秒未完成）
             pending.retain(|_, state| state.started_at.elapsed() < Duration::from_secs(10));
@@ -678,7 +457,7 @@ impl DnsHandler {
                 // 等待领导者完成（5 秒超时）
                 match tokio::time::timeout(Duration::from_secs(5), rx).await {
                     Ok(Ok(Some(response))) => {
-                        self.record_coalesced(&query_name, &format!("{:?}", query_type), start);
+                        self.record_coalesced(client_protocol, &query_name, &format!("{:?}", query_type), start);
                         return Some(response);
                     }
                     _ => {
@@ -686,6 +465,7 @@ impl DnsHandler {
                         // 这条查询同样是「收到了但没答复」，计入失败，
                         // 否则并发等待超时的请求会完全不出现在统计与日志里。
                         self.record_failure(
+                            client_protocol,
                             &query_name,
                             &format!("{:?}", query_type),
                             "coalesced-timeout",
@@ -706,13 +486,7 @@ impl DnsHandler {
             }
         }
 
-        // 根据策略选择DNS服务器并转发（如有指定分组则过滤）
-        let (response, server_name) = if let Some(ref group) = forward_group {
-            self.forward_with_strategy_for_group(query_bytes, group)
-                .await
-        } else {
-            self.forward_with_strategy(query_bytes).await
-        };
+        let (response, server_name) = self.forward_with_strategy(query_bytes).await;
 
         if let Some(response_bytes) = &response {
             let response_ip = Message::from_bytes(response_bytes)
@@ -727,8 +501,7 @@ impl DnsHandler {
 
             let latency = start.elapsed().as_millis() as u64;
 
-            // 代理请求不写入缓存，避免污染直连结果
-            if !is_proxy_request {
+            {
                 if let Ok(response_msg) = Message::from_bytes(response_bytes) {
                     // 缓存寿命取记录自身 TTL，配置项只当上限；TTL 为 0 的响应不缓存
                     let cap = Duration::from_secs(self.config.lock().unwrap().proxy.cache_ttl);
@@ -743,147 +516,23 @@ impl DnsHandler {
             }
 
             self.record_success(
+                client_protocol,
                 &query_name,
                 &format!("{:?}", query_type),
                 &response_ip,
                 &server_name,
                 latency,
-                forward_group.as_deref().unwrap_or("default"),
             );
         }
 
-        // 通知所有等待中的追随者
-        if !is_proxy_request {
-            self.notify_pending(&cache_key, response.clone()).await;
-        }
-
-        // 上游 DNS 全部失败时记录失败日志并返回 SERVFAIL 响应，
-        // 避免上游不可用时让客户端一直等到超时。
-        //
-        // 代理请求（proxy 分组）不回 SERVFAIL，等代理软件自行处理；但它同样是一次
-        // 收到却没答复的查询，必须计入统计，否则「总查询数」会整类漏掉 ——
-        // 代理分组没有可用上游时尤其明显。
+        self.notify_pending(&cache_key, response.clone()).await;
         if response.is_none() {
-            self.record_failure(&query_name, &format!("{:?}", query_type), "none", start);
-            if !is_proxy_request {
-                return Some(self.create_servfail_response(&query));
-            }
+            self.record_failure(client_protocol, &query_name, &format!("{:?}", query_type), "none", start);
+            return Some(self.create_servfail_response(&query));
         }
-
         response
     }
 
-    // 检查是否在黑名单中
-    fn is_blocked(&self, domain: &str) -> bool {
-        let blocklist = self.blocklist.lock().unwrap();
-
-        // 精确匹配
-        if blocklist.contains(domain) {
-            return true;
-        }
-
-        // 检查父域名
-        let parts: Vec<&str> = domain.split('.').collect();
-        for i in 1..parts.len() {
-            let parent = parts[i..].join(".");
-            if blocklist.contains(&parent) {
-                return true;
-            }
-        }
-
-        false
-    }
-
-    // 检查域名是否匹配 geosite 路由表，返回目标分组
-    fn check_geosite(&self, domain: &str) -> Option<String> {
-        // 停用期间表恒为空，这里显式短路，语义比依赖「表恰好是空的」更清楚
-        if !GEOSITE_ROUTING_ENABLED {
-            return None;
-        }
-
-        let map = self.geosite_map.lock().unwrap();
-
-        // 精确匹配
-        if let Some(group) = map.get(domain) {
-            return Some(group.clone());
-        }
-
-        // 检查父域名
-        let parts: Vec<&str> = domain.split('.').collect();
-        for i in 1..parts.len() {
-            let parent = parts[i..].join(".");
-            if let Some(group) = map.get(&parent) {
-                return Some(group.clone());
-            }
-        }
-
-        None
-    }
-
-    // 检查自定义规则，返回 (action, rule_name, target_group)
-    fn check_rules(&self, domain: &str) -> Option<(RuleAction, String, Option<String>)> {
-        let config = self.config.lock().unwrap();
-        let mut rules: Vec<_> = config.rules.iter().filter(|r| r.enabled).collect();
-        rules.sort_by_key(|r| r.priority);
-
-        for rule in rules {
-            let matched = match rule.rule_type {
-                RuleType::Exact => domain == rule.pattern.to_lowercase(),
-                RuleType::Wildcard => {
-                    let pattern = rule.pattern.replace("*", "").to_lowercase();
-                    domain.ends_with(&pattern) || domain == pattern.trim_end_matches('.')
-                }
-                RuleType::Regex => regex::Regex::new(&rule.pattern)
-                    .map(|re| re.is_match(domain))
-                    .unwrap_or(false),
-                // 黑名单类型规则自身就描述一个要拦的域名（含其子域名）。
-                // 订阅里的黑名单走 is_blocked 查表，这条用于用户手写的单条规则。
-                RuleType::Blocklist => {
-                    let pattern = rule.pattern.to_lowercase();
-                    let pattern = pattern.trim_end_matches('.');
-                    !pattern.is_empty()
-                        && (domain == pattern || domain.ends_with(&format!(".{}", pattern)))
-                }
-            };
-
-            if matched {
-                return Some((rule.action.clone(), rule.name.clone(), rule.target.clone()));
-            }
-        }
-
-        None
-    }
-
-    // 根据策略转发请求（使用指定分组的服务器）
-    async fn forward_with_strategy_for_group(
-        &self,
-        query_bytes: &[u8],
-        group: &str,
-    ) -> (Option<Vec<u8>>, String) {
-        let (strategy, group_servers) = {
-            let config = self.config.lock().unwrap();
-            let servers: Vec<_> = config
-                .upstream
-                .iter()
-                .filter(|s| s.enabled && s.group == group)
-                .cloned()
-                .collect();
-            (config.strategy.clone(), servers)
-        };
-
-        if group_servers.is_empty() {
-            self.warn_once(
-                &format!("group_without_server:{}", group),
-                &format!("分组 '{}' 没有启用的DNS服务器，回退到默认策略", group),
-            );
-            return self.forward_with_strategy(query_bytes).await;
-        }
-
-        self.do_forward(query_bytes, &strategy, &group_servers)
-            .await
-    }
-
-    // 根据策略转发请求（使用全部启用的服务器）
     async fn forward_with_strategy(&self, query_bytes: &[u8]) -> (Option<Vec<u8>>, String) {
         let (strategy, enabled_servers) = {
             let config = self.config.lock().unwrap();
@@ -905,7 +554,7 @@ impl DnsHandler {
             .await
     }
 
-    // 实际转发逻辑（供 forward_with_strategy 和 forward_with_strategy_for_group 共用）
+    // 实际转发逻辑
     async fn do_forward(
         &self,
         query_bytes: &[u8],
@@ -1067,8 +716,12 @@ impl DnsHandler {
         let upstream_query = prepare_upstream_query(&query_with_ecs);
 
         match server.protocol {
-            DnsProtocol::Udp | DnsProtocol::Tcp => {
+            DnsProtocol::Udp => {
                 self.forward_udp(&upstream_query, &server.ip, server.port)
+                    .await
+            }
+            DnsProtocol::Tcp => {
+                self.forward_tcp(&upstream_query, &server.ip, server.port)
                     .await
             }
             DnsProtocol::Doh => {
@@ -1173,6 +826,35 @@ impl DnsHandler {
     async fn forward_udp(&self, query_bytes: &[u8], ip: &str, port: u16) -> Option<Vec<u8>> {
         let addr = format!("{}:{}", ip, port);
         self.pool.udp_query(&addr, query_bytes).await
+    }
+
+    async fn forward_tcp(&self, query_bytes: &[u8], ip: &str, port: u16) -> Option<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let addr = SocketAddr::new(ip.parse().ok()?, port);
+        let query = Message::from_vec(query_bytes).ok()?;
+        let query_len = u16::try_from(query_bytes.len()).ok()?;
+        // 一个超时覆盖整次交换，防止上游只发帧头就一直占用连接。
+        let body = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+            stream.write_u16(query_len).await.ok()?;
+            stream.write_all(query_bytes).await.ok()?;
+            let response_len = usize::from(stream.read_u16().await.ok()?);
+            let mut body = vec![0; response_len];
+            stream.read_exact(&mut body).await.ok()?;
+            Some(body)
+        })
+        .await
+        .ok()??;
+        let response = Message::from_vec(&body).ok()?;
+        if response.message_type() != MessageType::Response
+            || response.id() != query.id()
+            || response.op_code() != query.op_code()
+            || response.queries() != query.queries()
+        {
+            return None;
+        }
+        Some(body)
     }
 
     async fn forward_doh(&self, query_bytes: &[u8], url: &str) -> Option<Vec<u8>> {
@@ -1281,32 +963,6 @@ impl DnsHandler {
     /// 按查询类型返回黑洞地址：A 回 0.0.0.0、AAAA 回 ::，让应用立刻连接失败；
     /// 其它类型没有黑洞语义，回空答案（NODATA）。统一用 NOERROR，
     /// 避免与「域名真的不存在」在客户端负缓存里混为一谈。
-    fn create_blocked_response(&self, query: &Message) -> Vec<u8> {
-        let mut response = self.build_response(query, ResponseCode::NoError);
-
-        if let Some(q) = query.queries().first() {
-            let blackhole = match q.query_type() {
-                RecordType::A => Some(RData::A(trust_dns_client::rr::rdata::A(
-                    std::net::Ipv4Addr::UNSPECIFIED,
-                ))),
-                RecordType::AAAA => Some(RData::AAAA(trust_dns_client::rr::rdata::AAAA(
-                    Ipv6Addr::UNSPECIFIED,
-                ))),
-                _ => None,
-            };
-
-            if let Some(rdata) = blackhole {
-                response.add_answer(Record::from_rdata(q.name().clone(), 300, rdata));
-            }
-        }
-
-        response.to_bytes().unwrap_or_default()
-    }
-
-    /// 创建 NODATA 响应（NOERROR + 空答案）
-    ///
-    /// 用于「这个类型的记录不该存在」的场景，例如屏蔽 IPv6 时的 AAAA 查询：
-    /// 客户端读到空答案会立刻改用 IPv4，而不是去连一个黑洞地址。
     fn create_nodata_response(&self, query: &Message) -> Vec<u8> {
         self.build_response(query, ResponseCode::NoError)
             .to_bytes()
@@ -1314,13 +970,6 @@ impl DnsHandler {
     }
 
     /// 创建 NXDOMAIN 响应
-    fn create_nxdomain_response(&self, query: &Message) -> Vec<u8> {
-        self.build_response(query, ResponseCode::NXDomain)
-            .to_bytes()
-            .unwrap_or_default()
-    }
-
-    /// 创建 SERVFAIL 响应
     fn create_servfail_response(&self, query: &Message) -> Vec<u8> {
         self.build_response(query, ResponseCode::ServFail)
             .to_bytes()
@@ -1329,12 +978,12 @@ impl DnsHandler {
 
     fn record_success(
         &self,
+        client_protocol: ClientProtocol,
         domain: &str,
         qtype: &str,
         response: &str,
         upstream: &str,
         latency: u64,
-        group: &str,
     ) {
         let mut stats = self.stats.lock().unwrap();
         stats.total_queries += 1;
@@ -1350,11 +999,11 @@ impl DnsHandler {
             timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
             domain: domain.to_string(),
             query_type: qtype.to_string(),
+            client_protocol,
             response: response.to_string(),
             upstream: upstream.to_string(),
             latency_ms: latency,
             action: "success".to_string(),
-            group: group.to_string(),
         };
 
         self.push_log(log);
@@ -1372,7 +1021,7 @@ impl DnsHandler {
         );
     }
 
-    fn record_blocked(&self, domain: &str, qtype: &str, upstream: &str, start: Instant) {
+    fn record_blocked(&self, client_protocol: ClientProtocol, domain: &str, qtype: &str, upstream: &str, start: Instant) {
         let mut stats = self.stats.lock().unwrap();
         stats.total_queries += 1;
         stats.blocked_queries += 1;
@@ -1386,11 +1035,11 @@ impl DnsHandler {
             timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
             domain: domain.to_string(),
             query_type: qtype.to_string(),
+            client_protocol,
             response: "0.0.0.0".to_string(),
             upstream: upstream.to_string(),
             latency_ms: start.elapsed().as_millis() as u64,
             action: "blocked".to_string(),
-            group: String::new(),
         };
 
         self.push_log(log);
@@ -1402,7 +1051,7 @@ impl DnsHandler {
         }
     }
 
-    fn record_failure(&self, domain: &str, qtype: &str, upstream: &str, start: Instant) {
+    fn record_failure(&self, client_protocol: ClientProtocol, domain: &str, qtype: &str, upstream: &str, start: Instant) {
         let mut stats = self.stats.lock().unwrap();
         stats.total_queries += 1;
 
@@ -1415,11 +1064,11 @@ impl DnsHandler {
             timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
             domain: domain.to_string(),
             query_type: qtype.to_string(),
+            client_protocol,
             response: "servfail".to_string(),
             upstream: upstream.to_string(),
             latency_ms: start.elapsed().as_millis() as u64,
             action: "failed".to_string(),
-            group: String::new(),
         };
 
         self.push_log(log);
@@ -1433,7 +1082,7 @@ impl DnsHandler {
         warn!("DNS查询失败: {} {} via {}", domain, qtype, upstream);
     }
 
-    fn record_cached(&self, domain: &str, qtype: &str, response: &str, start: Instant) {
+    fn record_cached(&self, client_protocol: ClientProtocol, domain: &str, qtype: &str, response: &str, start: Instant) {
         let mut stats = self.stats.lock().unwrap();
         stats.total_queries += 1;
         stats.cached_queries += 1;
@@ -1447,11 +1096,11 @@ impl DnsHandler {
             timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
             domain: domain.to_string(),
             query_type: qtype.to_string(),
+            client_protocol,
             response: response.to_string(),
             upstream: "cache".to_string(),
             latency_ms: start.elapsed().as_millis() as u64,
             action: "cached".to_string(),
-            group: String::new(),
         };
 
         self.push_log(log);
@@ -1477,18 +1126,17 @@ impl DnsHandler {
     /// 所有日志路径统一走这里，保证截断逻辑不会被漏掉导致日志无界增长。
     fn push_log(&self, log: DnsQueryLog) {
         if let Ok(mut logs) = self.logs.lock() {
-            logs.insert(0, log);
-            if logs.len() > MAX_LOG_ENTRIES {
-                logs.truncate(MAX_LOG_ENTRIES);
+            if logs.len() == MAX_LOG_ENTRIES {
+                logs.pop_back();
             }
+            logs.push_front(log);
         }
     }
 
     /// 取最近 limit 条查询日志（新到旧），供前端首次加载与仪表盘使用
     pub fn get_logs(&self, limit: usize) -> Vec<DnsQueryLog> {
         let logs = self.logs.lock().unwrap();
-        let count = limit.min(logs.len());
-        logs[..count].to_vec()
+        logs.iter().take(limit).cloned().collect()
     }
 
     /// 取 id 大于 since_id 的日志（旧到新），供前端增量刷新
@@ -1550,6 +1198,10 @@ impl DnsHandler {
         if let Ok(mut logs) = self.logs.lock() {
             logs.clear();
         }
+    }
+
+    pub fn resize_cache(&self, capacity: usize) {
+        self.cache.resize(capacity);
     }
 
     pub fn clear_cache(&self) {
@@ -1684,7 +1336,7 @@ impl DnsHandler {
     }
 
     /// 记录合并请求（请求合并命中）
-    fn record_coalesced(&self, domain: &str, qtype: &str, start: Instant) {
+    fn record_coalesced(&self, client_protocol: ClientProtocol, domain: &str, qtype: &str, start: Instant) {
         let mut stats = self.stats.lock().unwrap();
         stats.total_queries += 1;
 
@@ -1697,11 +1349,11 @@ impl DnsHandler {
             timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
             domain: domain.to_string(),
             query_type: qtype.to_string(),
+            client_protocol,
             response: "coalesced".to_string(),
             upstream: "coalesced".to_string(),
             latency_ms: start.elapsed().as_millis() as u64,
             action: "coalesced".to_string(),
-            group: String::new(),
         };
 
         self.push_log(log);
@@ -1843,7 +1495,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
 
         std::thread::spawn(move || {
-            worker.record_cached("example.com", "A", "1.2.3.4", Instant::now());
+            worker.record_cached(ClientProtocol::Udp, "example.com", "A", "1.2.3.4", Instant::now());
             tx.send(()).unwrap();
         });
 
@@ -1857,9 +1509,9 @@ mod tests {
         let handler = handler();
         let start = Instant::now();
 
-        handler.record_success("upstream.example", "A", "1.1.1.1", "DNS", 40, "default");
-        handler.record_cached("cached.example", "A", "1.2.3.4", start);
-        handler.record_blocked("ads.example", "A", "blocklist", start);
+        handler.record_success(ClientProtocol::Udp, "upstream.example", "A", "1.1.1.1", "DNS", 40);
+        handler.record_cached(ClientProtocol::Udp, "cached.example", "A", "1.2.3.4", start);
+        handler.record_blocked(ClientProtocol::Udp, "ads.example", "A", "-", start);
 
         let (_, _, _, avg_latency) = handler.get_stats();
         assert_eq!(avg_latency, 40.0, "平均延迟只应使用上游成功响应");
@@ -1874,6 +1526,25 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "手动运行日志写入微基准"]
+    fn bounded_log_write_benchmark() {
+        let handler = handler();
+        handler.record_cached(ClientProtocol::Udp, "log.example", "A", "192.0.2.1", Instant::now());
+        let sample = handler.get_logs(1).pop().unwrap();
+        for _ in 0..MAX_LOG_ENTRIES {
+            handler.push_log(sample.clone());
+        }
+        for _ in 0..3 {
+            let start = Instant::now();
+            for _ in 0..100_000 {
+                handler.push_log(sample.clone());
+            }
+            println!("100000 writes: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(handler.get_logs(MAX_LOG_ENTRIES + 1).len(), MAX_LOG_ENTRIES);
+    }
+
+    #[test]
     fn log_buffer_is_capped_on_every_record_path() {
         let handler = DnsHandler::new(
             Arc::new(Mutex::new(AppConfig::default())),
@@ -1883,8 +1554,8 @@ mod tests {
 
         // 缓存命中与阻止路径过去缺少截断，这里确认都不会突破上限
         for _ in 0..(MAX_LOG_ENTRIES + 50) {
-            handler.record_cached("cache.example", "A", "1.2.3.4", start);
-            handler.record_blocked("blocked.example", "A", "blocklist", start);
+            handler.record_cached(ClientProtocol::Udp, "cache.example", "A", "1.2.3.4", start);
+            handler.record_blocked(ClientProtocol::Udp, "blocked.example", "A", "-", start);
         }
 
         assert_eq!(handler.get_logs(MAX_LOG_ENTRIES * 2).len(), MAX_LOG_ENTRIES);
@@ -1897,9 +1568,9 @@ mod tests {
             Arc::new(DnsCache::new(16, Duration::from_secs(300))),
         );
         let start = Instant::now();
-        handler.record_cached("first.example", "A", "1.2.3.4", start);
+        handler.record_cached(ClientProtocol::Udp, "first.example", "A", "1.2.3.4", start);
         let cursor = handler.get_logs(1)[0].id;
-        handler.record_cached("second.example", "A", "1.2.3.4", start);
+        handler.record_cached(ClientProtocol::Udp, "second.example", "A", "1.2.3.4", start);
 
         let fresh = handler.get_logs_since(cursor);
         assert_eq!(fresh.len(), 1);
@@ -1914,7 +1585,7 @@ mod tests {
         );
         let start = Instant::now();
         for _ in 0..20 {
-            handler.record_cached("limit.example", "A", "1.2.3.4", start);
+            handler.record_cached(ClientProtocol::Udp, "limit.example", "A", "1.2.3.4", start);
         }
 
         assert_eq!(handler.get_logs(10).len(), 10);
@@ -1928,7 +1599,7 @@ mod tests {
         let handler = handler();
         let start = Instant::now();
         for index in 0..26 {
-            handler.record_cached(&format!("cache{}.example", index), "A", "1.2.3.4", start);
+            handler.record_cached(ClientProtocol::Udp, &format!("cache{}.example", index), "A", "1.2.3.4", start);
         }
 
         let first = handler.get_logs_page(0, 10, &LogFilter::default());
@@ -1962,9 +1633,9 @@ mod tests {
         let handler = handler();
         let start = Instant::now();
         for index in 0..26 {
-            handler.record_cached(&format!("cache{}.example", index), "A", "1.2.3.4", start);
+            handler.record_cached(ClientProtocol::Udp, &format!("cache{}.example", index), "A", "1.2.3.4", start);
         }
-        handler.record_blocked("ads.example", "A", "blocklist", start);
+        handler.record_blocked(ClientProtocol::Udp, "ads.example", "A", "-", start);
 
         let by_action = handler.get_logs_page(
             0,
@@ -2002,33 +1673,49 @@ mod tests {
         assert!(by_type.logs.is_empty());
     }
 
-    /// 代理分组的查询拿不到上游答复时也要计入统计
-    ///
-    /// 过去这条路径既不记失败也不记账（`!is_proxy_request` 直接把整条查询放过），
-    /// 于是代理分组没有可用上游期间，仪表盘的「总查询数」会停着不动。
     #[tokio::test]
-    async fn proxy_request_without_answer_is_counted_as_failure() {
+    async fn ipv4_only_policy_blocks_cached_aaaa_for_exact_domain() {
         let mut config = AppConfig::default();
-        // 默认分组设为 proxy，即可让它被判为「代理请求」；
-        // 上游清空，让转发立刻返回「没有可用服务器」，测试不碰真实网络
-        config.proxy.default_group = "proxy".to_string();
         config.upstream.clear();
-        let handler = DnsHandler::new(
-            Arc::new(Mutex::new(config)),
-            Arc::new(DnsCache::new(16, Duration::from_secs(300))),
-        );
+        let config = Arc::new(Mutex::new(config));
+        let cache = Arc::new(DnsCache::new(16, Duration::ZERO));
+        let handler = DnsHandler::new(config.clone(), cache.clone());
+        for (domain, kind) in [("api.example.test", RecordType::AAAA), ("api.example.test", RecordType::A), ("sub.api.example.test", RecordType::AAAA)] {
+            let mut response = build_query(domain, kind);
+            response.set_message_type(MessageType::Response);
+            let data = match kind {
+                RecordType::A => RData::A("192.0.2.1".parse().unwrap()),
+                _ => RData::AAAA("2001:db8::1".parse().unwrap()),
+            };
+            response.add_answer(Record::from_rdata(response.queries()[0].name().clone(), 60, data));
+            cache.put(format!("{domain}:{kind:?}"), response, Duration::from_secs(60), Duration::ZERO);
+        }
+        let resolve = |domain, kind| {
+            let bytes = build_query(domain, kind).to_bytes().unwrap();
+            let handler = &handler;
+            async move { Message::from_bytes(&handler.handle_query(&bytes, ClientProtocol::Udp).await.unwrap()).unwrap() }
+        };
+        assert_eq!(resolve("api.example.test", RecordType::AAAA).await.answers().len(), 1);
+        config.lock().unwrap().proxy.ipv4_only_domains.insert("api.example.test".into());
+        let blocked = resolve("API.Example.Test.", RecordType::AAAA).await;
+        assert_eq!(blocked.response_code(), ResponseCode::NoError);
+        assert!(blocked.answers().is_empty());
+        assert_eq!(resolve("api.example.test", RecordType::A).await.answers().len(), 1);
+        assert_eq!(resolve("sub.api.example.test", RecordType::AAAA).await.answers().len(), 1);
+        config.lock().unwrap().proxy.ipv4_only_domains.clear();
+        assert_eq!(resolve("api.example.test", RecordType::AAAA).await.answers().len(), 1);
+    }
 
-        let query = build_query("proxy.example.com", RecordType::A)
-            .to_bytes()
-            .unwrap();
-        // 代理请求失败时不回 SERVFAIL（交给代理软件），但仍要留痕
-        assert!(handler.handle_query(&query).await.is_none());
-
-        let (total, _, _, _) = handler.get_stats();
-        assert_eq!(total, 1, "代理请求失败必须计入总查询数");
-        let logs = handler.get_logs_since(0);
-        assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].action, "failed");
+    #[tokio::test]
+    async fn no_upstream_returns_servfail_and_records_failure() {
+        let mut config = AppConfig::default();
+        config.upstream.clear();
+        let handler = DnsHandler::new(Arc::new(Mutex::new(config)), Arc::new(DnsCache::new(16, Duration::from_secs(300))));
+        let query = build_query("example.test", RecordType::A).to_bytes().unwrap();
+        let reply = handler.handle_query(&query, ClientProtocol::Udp).await.unwrap();
+        assert_eq!(Message::from_bytes(&reply).unwrap().response_code(), ResponseCode::ServFail);
+        assert_eq!(handler.get_stats().0, 1);
+        assert_eq!(handler.get_logs_since(0)[0].action, "failed");
     }
 
     #[test]
@@ -2038,8 +1725,8 @@ mod tests {
             Arc::new(DnsCache::new(16, Duration::from_secs(300))),
         );
 
-        handler.warn_once("group_without_server:proxy", "分组没有可用服务器");
-        handler.warn_once("group_without_server:proxy", "分组没有可用服务器");
+        handler.warn_once("no_upstream", "没有可用服务器");
+        handler.warn_once("no_upstream", "没有可用服务器");
         handler.warn_once("no_enabled_server", "没有启用的DNS服务器");
 
         assert_eq!(handler.warned_messages.lock().unwrap().len(), 2);
@@ -2067,12 +1754,62 @@ mod tests {
         )
     }
 
+    async fn query_fake_tcp_upstream(response_id: u16) -> Option<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = crate::config::DnsServer {
+            name: "本地 TCP 上游".to_string(),
+            ip: addr.ip().to_string(),
+            port: addr.port(),
+            enabled: true,
+            protocol: DnsProtocol::Tcp,
+            doh_url: None,
+        };
+        let query = build_query("tcp.example.test.", RecordType::A);
+        let query_bytes = query.to_bytes().unwrap();
+        let handler = handler();
+        let exchange = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let len = stream.read_u16().await.unwrap();
+            let mut request = vec![0; usize::from(len)];
+            stream.read_exact(&mut request).await.unwrap();
+            let mut response = Message::from_vec(&request).unwrap();
+            assert_eq!(response.id(), query.id());
+            assert_eq!(response.queries(), query.queries());
+            response.set_id(response_id).set_message_type(MessageType::Response);
+            let body = response.to_bytes().unwrap();
+            stream.write_u16(u16::try_from(body.len()).unwrap()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        };
+        let (_, response) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(exchange, handler.forward_to_server(&query_bytes, &server))
+        })
+        .await
+        .expect("配置为 TCP 时应连接并完成长度前缀交换");
+        response
+    }
+
+    #[tokio::test]
+    async fn tcp_upstream_returns_a_matching_framed_response() {
+        let response = query_fake_tcp_upstream(0x4321).await.expect("应接受匹配响应");
+        assert_eq!(Message::from_vec(&response).unwrap().id(), 0x4321);
+    }
+
+    #[tokio::test]
+    async fn tcp_upstream_rejects_a_response_with_the_wrong_id() {
+        assert!(query_fake_tcp_upstream(0x4322).await.is_none());
+    }
+
     /// 首页趋势图的横轴必须固定为 60 个点，否则每 2 秒轮询的返回体
     /// 会随运行时间线性增长，图表也会越画越密
     #[test]
     fn timeline_always_has_exactly_sixty_buckets() {
         let handler = handler();
-        handler.record_success("a.example.com", "A", "1.1.1.1", "阿里 DNS", 5, "domestic");
+        handler.record_success(ClientProtocol::Udp, "a.example.com", "A", "1.1.1.1", "阿里 DNS", 5);
 
         let stats = handler.get_traffic_stats();
 
@@ -2092,17 +1829,16 @@ mod tests {
         let handler = handler();
 
         for _ in 0..3 {
-            handler.record_success("hot.example.com", "A", "1.1.1.1", "阿里 DNS", 5, "domestic");
+            handler.record_success(ClientProtocol::Udp, "hot.example.com", "A", "1.1.1.1", "阿里 DNS", 5);
         }
         handler.record_success(
+            ClientProtocol::Udp,
             "cold.example.com",
             "A",
             "2.2.2.2",
             "阿里 DNS",
-            120,
-            "domestic",
-        );
-        handler.record_blocked("ads.example.com", "A", "blocklist", Instant::now());
+            120);
+        handler.record_blocked(ClientProtocol::Udp, "ads.example.com", "A", "-", Instant::now());
 
         let stats = handler.get_traffic_stats();
 
@@ -2195,192 +1931,6 @@ mod tests {
         assert_eq!(timeline[timeline.len() - 1], ("00:00".to_string(), 6));
     }
 
-    /// 停用期间 geosite 订阅里的规则不得参与分流
-    ///
-    /// 这条同时锁住两个后果：域名不会被路由到（可能为空的）proxy 分组，
-    /// 也就不会被判为「代理请求」而跳过缓存。
-    #[test]
-    fn disabled_geosite_rules_do_not_route() {
-        let mut config = AppConfig::default();
-        config.subscriptions = vec![Subscription {
-            name: "Proxy 需代理域名".to_string(),
-            url: String::new(),
-            enabled: true,
-            rules: vec!["routed.example.com".to_string()],
-            last_updated: None,
-            sub_type: SubscriptionType::Geosite,
-            target_group: Some("proxy".to_string()),
-        }];
-
-        let handler = DnsHandler::new(
-            Arc::new(Mutex::new(config)),
-            Arc::new(DnsCache::new(16, Duration::from_secs(300))),
-        );
-
-        assert!(
-            !GEOSITE_ROUTING_ENABLED,
-            "当前阶段约定全部走直连，若改为 true 请同步更新本用例与规则页"
-        );
-        assert_eq!(
-            handler.check_geosite("routed.example.com"),
-            None,
-            "域名路由停用期间不得把域名分流到其它分组"
-        );
-        assert_eq!(
-            handler.check_geosite("sub.routed.example.com"),
-            None,
-            "父域名匹配同样不得生效"
-        );
-    }
-
-    /// 黑名单不受域名路由停用影响，广告过滤必须照常工作
-    #[test]
-    fn blocklist_still_applies_while_geosite_is_disabled() {
-        let mut config = AppConfig::default();
-        config.subscriptions = vec![
-            Subscription {
-                name: "广告拦截域名".to_string(),
-                url: String::new(),
-                enabled: true,
-                rules: vec!["ads.example.com".to_string()],
-                last_updated: None,
-                sub_type: SubscriptionType::Blocklist,
-                target_group: None,
-            },
-            Subscription {
-                name: "Proxy 需代理域名".to_string(),
-                url: String::new(),
-                enabled: true,
-                rules: vec!["normal.example.com".to_string()],
-                last_updated: None,
-                sub_type: SubscriptionType::Geosite,
-                target_group: Some("proxy".to_string()),
-            },
-        ];
-
-        let handler = DnsHandler::new(
-            Arc::new(Mutex::new(config)),
-            Arc::new(DnsCache::new(16, Duration::from_secs(300))),
-        );
-
-        assert!(
-            handler.is_blocked("ads.example.com"),
-            "广告过滤订阅必须仍然生效"
-        );
-        assert!(
-            handler.is_blocked("sub.ads.example.com"),
-            "黑名单的父域名匹配必须仍然生效"
-        );
-        assert!(!handler.is_blocked("normal.example.com"));
-    }
-
-    /// 自造响应必须是合法响应报文，否则客户端会当垃圾包丢掉
-    #[test]
-    fn self_built_responses_set_the_qr_bit() {
-        let handler = handler();
-        let query = build_query("ads.example.com", RecordType::A);
-
-        for bytes in [
-            handler.create_blocked_response(&query),
-            handler.create_nodata_response(&query),
-            handler.create_nxdomain_response(&query),
-            handler.create_servfail_response(&query),
-        ] {
-            let response = Message::from_bytes(&bytes).expect("响应必须可解析");
-            assert_eq!(
-                response.message_type(),
-                MessageType::Response,
-                "自造响应必须置 QR=1，Message::new() 默认是 Query"
-            );
-            assert_eq!(response.id(), 0x4321, "必须保留原始事务 ID");
-            assert_eq!(response.queries().len(), 1, "必须回显查询段");
-        }
-    }
-
-    #[test]
-    fn blocked_a_query_returns_blackhole_address() {
-        let handler = handler();
-        let bytes = handler.create_blocked_response(&build_query("ads.example.com", RecordType::A));
-        let response = Message::from_bytes(&bytes).unwrap();
-
-        assert_eq!(response.response_code(), ResponseCode::NoError);
-        assert_eq!(response.answers().len(), 1);
-        assert_eq!(
-            response.answers()[0].data().map(|d| d.to_string()),
-            Some("0.0.0.0".to_string()),
-            "A 查询应返回 0.0.0.0"
-        );
-    }
-
-    #[test]
-    fn blocked_aaaa_query_returns_blackhole_address_instead_of_an_a_record() {
-        let handler = handler();
-        let bytes =
-            handler.create_blocked_response(&build_query("ads.example.com", RecordType::AAAA));
-        let response = Message::from_bytes(&bytes).unwrap();
-
-        assert_eq!(response.answers().len(), 1);
-        assert_eq!(
-            response.answers()[0].record_type(),
-            RecordType::AAAA,
-            "AAAA 查询不能拿到 A 记录"
-        );
-        assert_eq!(
-            response.answers()[0].data().map(|d| d.to_string()),
-            Some("::".to_string())
-        );
-    }
-
-    #[test]
-    fn blocked_query_of_other_types_returns_empty_answer() {
-        let handler = handler();
-        let bytes =
-            handler.create_blocked_response(&build_query("ads.example.com", RecordType::MX));
-        let response = Message::from_bytes(&bytes).unwrap();
-
-        assert_eq!(response.response_code(), ResponseCode::NoError);
-        assert!(
-            response.answers().is_empty(),
-            "没有黑洞语义的类型应回空答案（NODATA）"
-        );
-    }
-
-    #[test]
-    fn blocklist_rule_type_matches_domain_and_subdomains() {
-        let mut config = AppConfig::default();
-        config.rules = vec![crate::config::Rule {
-            name: "拦截示例".to_string(),
-            pattern: "ads.example.com".to_string(),
-            rule_type: RuleType::Blocklist,
-            action: RuleAction::Block,
-            target: None,
-            enabled: true,
-            priority: 1,
-        }];
-        let handler = DnsHandler::new(
-            Arc::new(Mutex::new(config)),
-            Arc::new(DnsCache::new(16, Duration::from_secs(300))),
-        );
-
-        assert!(
-            handler.check_rules("ads.example.com").is_some(),
-            "应匹配域名本身"
-        );
-        assert!(
-            handler.check_rules("cdn.ads.example.com").is_some(),
-            "应匹配子域名"
-        );
-        assert!(
-            handler.check_rules("notads.example.com").is_none(),
-            "不应误伤同后缀但不同标签的域名"
-        );
-        assert!(
-            handler.check_rules("example.com").is_none(),
-            "不应把父域名一起拦掉"
-        );
-    }
-
-    /// 构造一条查询，可指定 ID 与 EDNS0 载荷尺寸
     fn build_query_with_id(domain: &str, id: u16, udp_payload: Option<u16>) -> Vec<u8> {
         let mut message = build_query(domain, RecordType::A);
         message.set_id(id);

@@ -55,6 +55,8 @@ struct UdpChannel {
     last_used: std::sync::Mutex<Instant>,
     /// 通知后台接收任务退出；通道被逐出连接池时必须显式关闭 socket。
     shutdown: watch::Sender<bool>,
+    #[cfg(test)]
+    fail_send: AtomicBool,
 }
 
 impl DnsConnectionPool {
@@ -133,14 +135,17 @@ impl DnsConnectionPool {
     /// 通过 UDP 通道发送 DNS 查询并获得响应
     ///
     /// 自动复用同一上游的 socket，通过 DNS ID 分发匹配响应。
-    /// 如果通道失效（后台接收任务崩溃），自动剔除并在下次查询时重建。
+    /// 通道失效时，淘汰旧通道并在当前查询中最多重试一次。
     pub async fn udp_query(&self, addr: &str, query_bytes: &[u8]) -> Option<Vec<u8>> {
-        let channel = self.get_udp_channel(addr).await?;
-        let result = channel.query(query_bytes).await;
-        if result.is_none() && !channel.is_alive() {
+        for _ in 0..2 {
+            let channel = self.get_udp_channel(addr).await?;
+            let result = channel.query(query_bytes).await;
+            if result.is_some() || channel.is_alive() {
+                return result;
+            }
             self.remove_udp_channel(addr, &channel);
         }
-        result
+        None
     }
 
     // ─── DoT 部分 ────────────────────────────────
@@ -386,6 +391,8 @@ impl UdpChannel {
             alive: alive.clone(),
             last_used: std::sync::Mutex::new(Instant::now()),
             shutdown,
+            #[cfg(test)]
+            fail_send: AtomicBool::new(false),
         };
 
         // 启动后台接收任务：持续读取 DNS 响应，按 ID 分发给等待者。
@@ -484,8 +491,20 @@ impl UdpChannel {
         }
 
         // 4. 发送查询
-        if let Err(e) = self.socket.send(&query).await {
+        #[cfg(test)]
+        let send_result = if self.fail_send.load(Ordering::Relaxed) {
+            Err(std::io::Error::from_raw_os_error(10022))
+        } else {
+            self.socket.send(&query).await
+        };
+        #[cfg(not(test))]
+        let send_result = self.socket.send(&query).await;
+        if let Err(e) = send_result {
             warn!("[连接池] UDP 发送失败: {}", e);
+            // Windows 网络变化后，发送可能报 WSAEINVAL，但接收任务仍在等待。
+            if e.raw_os_error() == Some(10022) && cfg!(windows) {
+                self.shutdown();
+            }
             // 清理 pending 条目
             let mut map = self.pending.lock().await;
             map.remove(&our_id);
@@ -514,5 +533,35 @@ impl UdpChannel {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn udp_query_recovers_from_invalid_socket_without_restart() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = upstream.local_addr().unwrap().to_string();
+        let pool = DnsConnectionPool::new(1, Duration::from_secs(30));
+        let old = pool.get_udp_channel(&addr).await.unwrap();
+        let old_addr = old.socket.local_addr().unwrap();
+        old.fail_send.store(true, Ordering::Relaxed);
+        let query = [0x12, 0x34, 0x01, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
+        let responder = tokio::spawn(async move {
+            let mut packet = [0u8; 512];
+            let (len, peer) = upstream.recv_from(&mut packet).await.unwrap();
+            assert_ne!(peer, old_addr);
+            packet[2] |= 0x80;
+            upstream.send_to(&packet[..len], peer).await.unwrap();
+        });
+        let actual = tokio::time::timeout(Duration::from_secs(2), pool.udp_query(&addr, &query))
+            .await.unwrap().expect("失效通道应在同一次查询中自动恢复");
+        responder.await.unwrap();
+        let mut expected = query;
+        expected[2] |= 0x80;
+        assert_eq!(actual, expected);
     }
 }

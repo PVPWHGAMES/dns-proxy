@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
-import { Save, Plus, Trash2, Server, Wifi, Database, Zap, RefreshCw, Timer, Monitor } from "lucide-react";
-import { api, AppConfig, DnsServer, DnsProtocol, DnsStrategy, DnsLatencyResult, ServerGroup, DnsTakeoverStatus } from "../lib/api";
+import { Save, Plus, Trash2, Server, Wifi, Zap, RefreshCw, Timer, Monitor } from "lucide-react";
+import { api, AppConfig, DnsServer, DnsProtocol, DnsStrategy, DnsLatencyResult, DnsTakeoverStatus } from "../lib/api";
 import MessageBanner from "../components/ui/MessageBanner";
 import Badge from "../components/ui/Badge";
 
@@ -15,6 +15,26 @@ export default function Settings() {
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [takeover, setTakeover] = useState<DnsTakeoverStatus | null>(null);
   const [restoring, setRestoring] = useState(false);
+
+  const [ipv4Domain, setIpv4Domain] = useState("");
+  const [updatingIpv4Domains, setUpdatingIpv4Domains] = useState(false);
+
+  const updateIpv4Domain = async (domain: string, enabled: boolean) => {
+    setUpdatingIpv4Domains(true);
+    try {
+      const domains = await api.setIpv4OnlyDomain(domain, enabled);
+      setConfig((current) => current && ({
+        ...current,
+        proxy: { ...current.proxy, ipv4_only_domains: domains },
+      }));
+      if (enabled) setIpv4Domain("");
+      setMessage({ type: "success", text: "IPv4 专用域名已更新，无需重启服务。" });
+    } catch (error) {
+      setMessage({ type: "error", text: `保存 IPv4 专用域名失败：${error}` });
+    } finally {
+      setUpdatingIpv4Domains(false);
+    }
+  };
 
   // 加载配置
   useEffect(() => {
@@ -89,29 +109,27 @@ export default function Settings() {
     }
   };
 
-  // 保存配置并自动重启服务
   const handleSave = async () => {
     if (!config) return;
     setSaving(true);
     setMessage(null);
     try {
-      await api.saveConfig(config);
-
-      // 自动重启服务使配置生效
-      try {
-        const isRunning = await api.getServerStatus();
-        if (isRunning) {
-          await api.stopServer();
-          await new Promise((resolve) => setTimeout(resolve, 500));
-        }
-        await api.startServer();
-        setMessage({ type: "success", text: "配置已保存，服务已自动重启。" });
-      } catch (restartErr) {
-        setMessage({ type: "success", text: "配置已保存，但服务重启失败: " + restartErr });
+      const next = config.proxy.takeover_system_dns ? {
+        ...config,
+        proxy: { ...config.proxy, listen_address: "127.0.0.1", listen_port: 53, protocol: "both" },
+      } : config;
+      await api.saveConfig(next);
+      if (next !== config) {
+        setConfig((current) => current && ({
+          ...current,
+          proxy: { ...current.proxy, listen_address: "127.0.0.1", listen_port: 53, protocol: "both" },
+        }));
       }
+      setMessage({ type: "success", text: "DNS 设置已保存。若服务未运行，新设置将在下次启动时生效。" });
     } catch (e) {
-      setMessage({ type: "error", text: "保存失败: " + e });
+      setMessage({ type: "error", text: "保存并应用失败：" + e });
     } finally {
+      await loadTakeoverStatus();
       setSaving(false);
     }
   };
@@ -126,7 +144,6 @@ export default function Settings() {
       enabled: true,
       protocol: "udp",
       doh_url: "",
-      group: "default",
     };
     setConfig({
       ...config,
@@ -233,6 +250,33 @@ export default function Settings() {
       {/* 消息提示 */}
       {message && <MessageBanner type={message.type} text={message.text} />}
 
+      <fieldset disabled={saving} className="min-w-0 space-y-3 rounded-xl border bg-card p-4">
+        <legend className="px-1 font-semibold">运行模式</legend>
+        <p className="text-sm text-muted-foreground">选择模式后，点击本页底部的「保存并应用」才会切换。</p>
+        {[
+          { independent: true, port: 53, title: "独立 DNS 代理（默认）", description: "无需其他代理软件。监听 127.0.0.1:53（UDP + TCP），服务自检通过后接管 Windows 系统 DNS。" },
+          { independent: false, port: 5353, title: "联动 DNS", description: "仅提供 DNS 解析，不接管 Windows 系统 DNS。默认监听 127.0.0.1:5353（UDP + TCP），适合给 FlowZ 等软件作为本地 DNS 上游。" },
+        ].map(({ independent, port, title, description }) => (
+          <label key={port} className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 ${config.proxy.takeover_system_dns === independent ? "border-primary/60 bg-primary/5" : ""}`}>
+            <input type="radio" name="dns-mode" className="mt-1"
+              checked={config.proxy.takeover_system_dns === independent}
+              onChange={() => setConfig((current) => current && ({
+                ...current,
+                proxy: { ...current.proxy, listen_address: "127.0.0.1", listen_port: port, protocol: "both", takeover_system_dns: independent },
+              }))} />
+            <span>
+              <span className="block text-sm font-medium">{title}</span>
+              <span className="mt-1 block text-xs text-muted-foreground">{description}</span>
+            </span>
+          </label>
+        ))}
+        {!config.proxy.takeover_system_dns && (
+          <p className="text-xs text-muted-foreground">
+            FlowZ 继续负责 TUN。保存后，将 FlowZ 国内 DNS 上游指向 DNSProxy 的监听地址与端口，默认填 <code>udp://127.0.0.1:5353</code>。不要将 DNSProxy 的上游再指回 FlowZ。
+          </p>
+        )}
+      </fieldset>
+
       {/* 监听设置 */}
       <div className="bg-card rounded-xl border">
         <div className="p-4 border-b flex items-center gap-2">
@@ -240,6 +284,10 @@ export default function Settings() {
           <h3 className="font-semibold">监听设置</h3>
         </div>
         <div className="p-4 space-y-4">
+          {config.proxy.takeover_system_dns && (
+            <p className="text-xs text-muted-foreground">独立模式固定使用本机 53 端口，同时监听 UDP 和 TCP。</p>
+          )}
+          <fieldset disabled={saving || config.proxy.takeover_system_dns} className="min-w-0 space-y-4 disabled:opacity-70">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="block text-sm font-medium mb-2">监听地址</label>
@@ -307,25 +355,34 @@ export default function Settings() {
             </p>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          </fieldset>
+
+          <section className="rounded-lg border p-3 space-y-3" aria-labelledby="dns-cache-title">
+            <h4 id="dns-cache-title" className="text-sm font-semibold">DNS 缓存</h4>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className="block text-sm font-medium mb-2">缓存大小</label>
+              <label htmlFor="dns-cache-size" className="block text-sm font-medium mb-2">最大缓存条目数</label>
               <input
                 type="number"
+                id="dns-cache-size"
+                min={0}
+                max={100000}
                 value={config.proxy.cache_size}
                 onChange={(e) =>
                   setConfig({
                     ...config,
-                    proxy: { ...config.proxy, cache_size: parseInt(e.target.value) || 1000 },
+                    proxy: { ...config.proxy, cache_size: Math.min(100000, Math.max(0, parseInt(e.target.value, 10) || 0)) },
                   })
                 }
                 className="w-full px-3 py-2 border rounded-lg bg-background"
               />
             </div>
             <div>
-              <label className="block text-sm font-medium mb-2">缓存TTL上限 (秒)</label>
+              <label htmlFor="dns-cache-ttl" className="block text-sm font-medium mb-2">缓存 TTL 上限（秒）</label>
               <input
+                id="dns-cache-ttl"
                 type="number"
+                min={0}
                 value={config.proxy.cache_ttl}
                 onChange={(e) =>
                   setConfig({
@@ -336,10 +393,12 @@ export default function Settings() {
                 className="w-full px-3 py-2 border rounded-lg bg-background"
               />
               <p className="text-xs text-muted-foreground mt-1">
-                使用果冻解析时建议填 0，直接使用权威服务器返回的原始 TTL；填写其他数值时，缓存 TTL 将受此上限限制。命中缓存后 TTL 会按驻留时间递减
+                TTL 上限填 0 时不额外限制上游 TTL。缓存命中时会扣除已缓存的时间。
               </p>
             </div>
-          </div>
+            </div>
+            <p className="text-xs text-muted-foreground">最大缓存条目数填 0 可关闭缓存。保存后生效。</p>
+          </section>
 
           {/* DoH 引导解析服务器 */}
           <div>
@@ -359,27 +418,8 @@ export default function Settings() {
 
           {/* 系统 DNS 接管 */}
           <div className="border rounded-lg p-3 space-y-3">
-            <label className="flex items-start gap-3 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={config.proxy.takeover_system_dns}
-                onChange={(e) =>
-                  setConfig({
-                    ...config,
-                    proxy: { ...config.proxy, takeover_system_dns: e.target.checked },
-                  })
-                }
-                className="w-4 h-4 mt-0.5"
-              />
-              <div>
-                <p className="text-sm font-medium">接管系统 DNS</p>
-                <p className="text-xs text-muted-foreground">
-                  启动服务时把在用网卡的 DNS 指向本机代理，停止服务或退出程序时按原配置精确还原
-                </p>
-              </div>
-            </label>
-
-            <div className="pl-7 space-y-3">
+            <p className="text-sm font-medium">系统 DNS 接管状态</p>
+            <div className="space-y-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="text-xs">
                   {takeover?.active ? (
@@ -443,6 +483,39 @@ export default function Settings() {
               <p className="text-xs text-muted-foreground">屏蔽所有 AAAA 记录</p>
             </div>
           </label>
+
+          <section className="space-y-3 pt-3 border-t" aria-labelledby="ipv4-only-title">
+            <h4 id="ipv4-only-title" className="text-sm font-medium">IPv4 专用域名</h4>
+            <p className="text-xs text-muted-foreground">
+              仅对下列精确域名的 AAAA 查询返回无记录，不包含子域名。添加或移除后立即生效，无需点击页面的保存按钮。
+            </p>
+            <form className="flex gap-2" onSubmit={(event) => {
+              event.preventDefault();
+              if (!updatingIpv4Domains && !saving && ipv4Domain.trim()) void updateIpv4Domain(ipv4Domain, true);
+            }}>
+              <input
+                aria-label="IPv4 专用域名"
+                placeholder="api.example.com"
+                value={ipv4Domain}
+                onChange={(event) => setIpv4Domain(event.target.value)}
+                className="min-w-0 flex-1 rounded-lg border bg-background px-3 py-2 text-sm"
+              />
+              <button type="submit" disabled={!ipv4Domain.trim() || updatingIpv4Domains || saving}
+                className="rounded-lg border px-3 py-2 text-sm disabled:opacity-50">添加</button>
+            </form>
+            {config.proxy.ipv4_only_domains.length > 0 && (
+              <ul className="divide-y rounded-lg border">
+                {config.proxy.ipv4_only_domains.map((domain) => (
+                  <li key={domain} className="flex items-center justify-between gap-2 px-3 py-2 text-sm">
+                    <span className="min-w-0 break-all">{domain}</span>
+                    <button type="button" disabled={updatingIpv4Domains || saving} aria-label={`移除 ${domain}`}
+                      onClick={() => void updateIpv4Domain(domain, false)}
+                      className="shrink-0 text-muted-foreground hover:text-foreground disabled:opacity-50">移除</button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
 
           {/* ECS 配置 */}
           <div className="space-y-3 pt-3 border-t">
@@ -527,29 +600,6 @@ export default function Settings() {
             )}
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-sm font-medium mb-2">默认分组</label>
-              <select
-                value={config.proxy.default_group}
-                onChange={(e) =>
-                  setConfig({
-                    ...config,
-                    proxy: { ...config.proxy, default_group: e.target.value },
-                  })
-                }
-                className="w-full px-3 py-2 border rounded-lg bg-background"
-              >
-                <option value="">使用所有服务器（不筛选）</option>
-                {(config.server_groups || []).map((g) => (
-                  <option key={g.name} value={g.name}>{g.description || g.name}</option>
-                ))}
-              </select>
-              <p className="text-xs text-muted-foreground mt-1">
-                未匹配任何规则时，默认使用此分组的服务器解析
-              </p>
-            </div>
-          </div>
         </div>
       </div>
 
@@ -715,15 +765,6 @@ export default function Settings() {
                   placeholder="服务器名称"
                 />
                 <select
-                  value={server.group || "default"}
-                  onChange={(e) => handleServerChange(index, "group", e.target.value)}
-                  className="px-3 py-1.5 border rounded bg-background text-sm"
-                >
-                  {(config.server_groups || []).map((g) => (
-                    <option key={g.name} value={g.name}>{g.description || g.name}</option>
-                  ))}
-                </select>
-                <select
                   value={server.protocol}
                   onChange={(e) => handleProtocolChange(index, e.target.value as DnsProtocol)}
                   className="px-3 py-1.5 border rounded bg-background text-sm"
@@ -809,129 +850,30 @@ export default function Settings() {
         </div>
       </div>
 
-      {/* 服务器分组管理 */}
-      <div className="bg-card rounded-xl border">
-        <div className="p-4 border-b flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Database className="w-5 h-5 text-primary" />
-            <h3 className="font-semibold">服务器分组</h3>
-          </div>
-          <button
-            onClick={() => {
-              if (!config) return;
-              const name = prompt("分组名称 (英文，如 custom):");
-              if (!name) return;
-              const desc = prompt("分组描述:") || name;
-              if (config.server_groups.some((g) => g.name === name)) {
-                alert("该分组已存在");
-                return;
-              }
-              setConfig({
-                ...config,
-                server_groups: [...(config.server_groups || []), { name, description: desc }],
-              });
-            }}
-            className="flex items-center gap-2 px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90"
-          >
-            <Plus className="w-4 h-4" />
-            添加分组
-          </button>
-        </div>
-        <div className="p-4">
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
-            {(config.server_groups || []).map((group) => {
-              const serverCount = config.upstream.filter((s) => (s.group || "default") === group.name).length;
-              return (
-                <div key={group.name} className="p-3 border rounded-lg">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="font-medium text-sm">{group.description || group.name}</p>
-                      <p className="text-xs text-muted-foreground">{group.name} · {serverCount} 个服务器</p>
-                    </div>
-                    {group.name !== "default" && group.name !== "domestic" && group.name !== "proxy" && (
-                      <button
-                        onClick={() => {
-                          if (!config) return;
-                          setConfig({
-                            ...config,
-                            server_groups: config.server_groups.filter((g) => g.name !== group.name),
-                          });
-                        }}
-                        className="p-1 text-muted-foreground hover:text-destructive"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </div>
-
       {/* 预设服务器 */}
       <div className="bg-card rounded-xl border p-4">
         <h4 className="font-semibold mb-3">快速添加预设服务器</h4>
-        <div className="space-y-3">
-          <div>
-            <p className="text-xs text-muted-foreground mb-2">🇨🇳 国内 DNS（直连）</p>
-            <div className="flex flex-wrap gap-2">
-              {[
-                { name: "阿里 DoH", ip: "223.5.5.5", protocol: "doh" as DnsProtocol, doh_url: "https://dns.alidns.com/dns-query", group: "domestic" },
-                { name: "114DNS", ip: "114.114.114.114", protocol: "udp" as DnsProtocol, group: "domestic" },
-                { name: "腾讯 DNS", ip: "119.29.29.29", protocol: "udp" as DnsProtocol, group: "domestic" },
-              ].map((preset) => (
-                <button
-                  key={preset.name}
-                  onClick={() => {
-                    if (!config) return;
-                    const exists = config.upstream.some((s) => s.ip === preset.ip && s.protocol === preset.protocol);
-                    if (!exists) {
-                      setConfig({
-                        ...config,
-                        upstream: [
-                          ...config.upstream,
-                          { ...preset, port: preset.protocol === "doh" ? 443 : 53, enabled: true },
-                        ],
-                      });
-                    }
-                  }}
-                  className="px-3 py-1.5 text-sm border rounded-lg hover:bg-muted"
-                >
-                  + {preset.name}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div>
-            <p className="text-xs text-muted-foreground mb-2">🔗 代理 DNS（代理）</p>
-            <div className="flex flex-wrap gap-2">
-              {[
-                { name: "Clash DNS", ip: "127.0.0.1", port: 1053, protocol: "udp" as DnsProtocol, group: "proxy" },
-              ].map((preset) => (
-                <button
-                  key={preset.name}
-                  onClick={() => {
-                    if (!config) return;
-                    const exists = config.upstream.some((s) => s.ip === preset.ip && s.port === preset.port);
-                    if (!exists) {
-                      setConfig({
-                        ...config,
-                        upstream: [
-                          ...config.upstream,
-                          { ...preset, enabled: true, doh_url: "" },
-                        ],
-                      });
-                    }
-                  }}
-                  className="px-3 py-1.5 text-sm border rounded-lg hover:bg-muted"
-                >
-                  + {preset.name}
-                </button>
-              ))}
-            </div>
-          </div>
+        <div className="flex flex-wrap gap-2">
+          {[
+            { name: "阿里 DoH", ip: "223.5.5.5", protocol: "doh" as DnsProtocol, doh_url: "https://dns.alidns.com/dns-query" },
+            { name: "114DNS", ip: "114.114.114.114", protocol: "udp" as DnsProtocol },
+            { name: "腾讯 DNS", ip: "119.29.29.29", protocol: "udp" as DnsProtocol },
+          ].map((preset) => (
+            <button
+              key={preset.name}
+              onClick={() => {
+                if (!config.upstream.some((s) => s.ip === preset.ip && s.protocol === preset.protocol)) {
+                  setConfig({
+                    ...config,
+                    upstream: [...config.upstream, { ...preset, port: preset.protocol === "doh" ? 443 : 53, enabled: true }],
+                  });
+                }
+              }}
+              className="px-3 py-1.5 text-sm border rounded-lg hover:bg-muted"
+            >
+              + {preset.name}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -943,7 +885,7 @@ export default function Settings() {
           className="flex items-center gap-2 px-6 py-3 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50"
         >
           <Save className="w-5 h-5" />
-          {saving ? "保存中..." : "保存设置"}
+          {saving ? "正在保存并应用…" : "保存并应用"}
         </button>
       </div>
     </div>

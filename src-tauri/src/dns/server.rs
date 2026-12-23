@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::dns::cache::{CacheStats, DnsCache};
 use crate::dns::handler::{DnsHandler, LogFilter, LogPage, TrafficStats};
-use crate::dns::DnsQueryLog;
+use crate::dns::{ClientProtocol, DnsQueryLog};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -82,6 +82,7 @@ fn build_truncated_response(query: &Message) -> Vec<u8> {
 }
 
 pub struct DnsServer {
+    config: Arc<std::sync::Mutex<AppConfig>>,
     handler: Arc<DnsHandler>,
     sockets: Vec<Arc<UdpSocket>>,
     tcp_listeners: Vec<Arc<TcpListener>>,
@@ -90,7 +91,6 @@ pub struct DnsServer {
     running: Arc<Mutex<bool>>,
     listen_addr: String,
     transport: String,
-    update_interval_minutes: u64,
     /// 本地请求的并发闸门，保证上游卡住时任务数量仍有上限。
     query_permits: Arc<Semaphore>,
 }
@@ -102,7 +102,7 @@ impl DnsServer {
     /// 这里只短暂加锁读出构造期需要的几个字段，不再克隆整份配置 ——
     /// 订阅规则动辄十几万条，克隆一次就是十几 MB，而它只在初始化时需要。
     pub fn new(config: Arc<std::sync::Mutex<AppConfig>>) -> Self {
-        let (cache_size, cache_ttl, listen_addr, transport, update_interval_minutes) = {
+        let (cache_size, cache_ttl, listen_addr, transport) = {
             let guard = config
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -111,7 +111,6 @@ impl DnsServer {
                 guard.proxy.cache_ttl,
                 format!("{}:{}", guard.proxy.listen_address, guard.proxy.listen_port),
                 guard.proxy.protocol.clone(),
-                guard.subscription_update_interval,
             )
         };
 
@@ -119,10 +118,11 @@ impl DnsServer {
             cache_size,
             std::time::Duration::from_secs(cache_ttl),
         ));
-        let handler = Arc::new(DnsHandler::new(config, cache));
+        let handler = Arc::new(DnsHandler::new(config.clone(), cache));
         let (shutdown, _) = watch::channel(false);
 
         Self {
+            config,
             handler,
             sockets: Vec::new(),
             tcp_listeners: Vec::new(),
@@ -130,7 +130,6 @@ impl DnsServer {
             running: Arc::new(Mutex::new(false)),
             listen_addr,
             transport,
-            update_interval_minutes,
             query_permits: Arc::new(Semaphore::new(MAX_INFLIGHT_QUERIES)),
         }
     }
@@ -150,6 +149,12 @@ impl DnsServer {
         // 等待端口释放
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
+        {
+            let config = self.config.lock().unwrap_or_else(|error| error.into_inner());
+            self.listen_addr = format!("{}:{}", config.proxy.listen_address, config.proxy.listen_port);
+            self.transport.clone_from(&config.proxy.protocol);
+            self.handler.resize_cache(config.proxy.cache_size);
+        }
         let transport = Transport::from_config(&self.transport);
         let targets = self.listen_targets();
 
@@ -219,13 +224,6 @@ impl DnsServer {
         let mut running = self.running.lock().await;
         *running = true;
 
-        // 启动时自动更新订阅
-        let handler_init = self.handler.clone();
-        tokio::spawn(async move {
-            info!("启动时更新订阅...");
-            handler_init.update_subscriptions().await;
-        });
-
         // 每个监听地址一个 UDP 接收循环
         for socket in self.sockets.clone() {
             self.spawn_udp_loop(socket, shutdown_rx.clone(), self.query_permits.clone());
@@ -240,28 +238,6 @@ impl DnsServer {
             "DNS服务器已启动，UDP 监听地址数: {}，TCP 监听地址数: {}",
             udp_count, tcp_count
         );
-
-        // 启动定时更新订阅
-        if self.update_interval_minutes > 0 {
-            let handler_timer = self.handler.clone();
-            let interval_minutes = self.update_interval_minutes;
-            let mut shutdown_timer = shutdown_rx.clone();
-
-            tokio::spawn(async move {
-                let interval = std::time::Duration::from_secs(interval_minutes * 60);
-                info!("定时更新订阅已启用，间隔: {} 分钟", interval_minutes);
-
-                loop {
-                    tokio::select! {
-                        _ = shutdown_timer.changed() => break,
-                        _ = tokio::time::sleep(interval) => {
-                            info!("定时更新订阅...");
-                            handler_timer.update_subscriptions().await;
-                        }
-                    }
-                }
-            });
-        }
 
         // 启动定期连接池维护（每 60 秒清理过期连接和缓存）
         {
@@ -338,7 +314,7 @@ impl DnsServer {
 
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let Some(response) = handler.handle_query(&query_bytes).await else {
+                    let Some(response) = handler.handle_query(&query_bytes, ClientProtocol::Udp).await else {
                         return;
                     };
                     let response = fit_udp_response(&query_bytes, response);
@@ -451,8 +427,9 @@ impl DnsServer {
 
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
 
-        // 设置 SO_REUSEADDR，允许快速重用端口
-        socket.set_reuse_address(true)?;
+        if addr.port() != 53 {
+            socket.set_reuse_address(true)?;
+        }
         socket.bind(&addr.into())?;
         Self::disable_udp_conn_reset(&socket);
 
@@ -476,7 +453,9 @@ impl DnsServer {
         };
 
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-        socket.set_reuse_address(true)?;
+        if addr.port() != 53 {
+            socket.set_reuse_address(true)?;
+        }
         socket.bind(&addr.into())?;
         socket.listen(128)?;
 
@@ -581,10 +560,6 @@ impl DnsServer {
         self.handler.cleanup_expired_cache();
     }
 
-    pub async fn update_subscriptions(&self) {
-        self.handler.update_subscriptions().await;
-    }
-
     pub async fn get_config(&self) -> AppConfig {
         self.handler.get_config().await
     }
@@ -645,7 +620,7 @@ async fn serve_dns_tcp_stream(
         let mut query = vec![0u8; query_len];
         stream.read_exact(&mut query).await?;
 
-        let Some(response) = handler.handle_query(&query).await else {
+        let Some(response) = handler.handle_query(&query, ClientProtocol::Tcp).await else {
             warn!("DNS TCP 查询处理失败，关闭连接");
             return Ok(());
         };
@@ -660,7 +635,6 @@ async fn serve_dns_tcp_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Subscription, SubscriptionType};
     use trust_dns_client::rr::{Name, RData, Record, RecordType};
     use trust_dns_proto::op::{Edns, Query};
 
@@ -675,21 +649,12 @@ mod tests {
     /// 构造一份把 BLOCKED_DOMAIN 拦掉的配置
     ///
     /// 命中黑名单的查询在本地直接生成响应，测试因此完全不依赖网络。
-    fn blocked_config() -> AppConfig {
+    fn local_only_config() -> AppConfig {
         let mut config = AppConfig::default();
-        config.subscriptions = vec![Subscription {
-            name: "测试黑名单".to_string(),
-            url: String::new(),
-            enabled: true,
-            rules: vec![BLOCKED_DOMAIN.to_string()],
-            last_updated: None,
-            sub_type: SubscriptionType::Blocklist,
-            target_group: None,
-        }];
+        config.upstream.clear();
         config
     }
 
-    /// 构造一条查询，`udp_payload` 为 Some 时附带对应尺寸的 EDNS0 OPT
     fn build_query(domain: &str, udp_payload: Option<u16>) -> Vec<u8> {
         let mut message = Message::new();
         message.set_id(0x1234);
@@ -760,6 +725,34 @@ mod tests {
             12345,
             "服务器侧看到的必须是同一个配置实例，而不是构造时克隆的副本"
         );
+    }
+
+    #[tokio::test]
+    async fn restart_uses_updated_loopback_port_and_transport() {
+        let mut config = AppConfig::default();
+        config.proxy.listen_port = 0;
+        config.proxy.protocol = "udp".to_string();
+        let shared = shared_config(config);
+        let mut server = DnsServer::new(shared.clone());
+        server.start().await.unwrap();
+        server.stop().await;
+
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        {
+            let mut config = shared.lock().unwrap();
+            config.proxy.listen_port = address.port();
+            config.proxy.protocol = "tcp".to_string();
+            config.proxy.cache_size = 0;
+        }
+        drop(reservation);
+
+        server.start().await.unwrap();
+        assert_eq!(server.get_cache_stats().max_size, 0);
+        tokio::net::TcpStream::connect(address)
+            .await
+            .expect("重启后应在新端口接受 TCP 连接");
+        server.stop().await;
     }
 
     #[test]
@@ -881,7 +874,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let handler = Arc::new(DnsHandler::new(
-            shared_config(blocked_config()),
+            shared_config(local_only_config()),
             Arc::new(DnsCache::new(16, std::time::Duration::from_secs(300))),
         ));
         let server_handler = handler.clone();
@@ -917,11 +910,8 @@ mod tests {
         let message = Message::from_bytes(&response).expect("TCP 响应必须可解析");
         assert_eq!(message.message_type(), MessageType::Response);
         assert_eq!(message.id(), 0x1234);
-        assert_eq!(
-            message.answers()[0].data().map(|d| d.to_string()),
-            Some("0.0.0.0".to_string()),
-            "TCP 通道应返回与 UDP 一致的拦截结果"
-        );
+        assert_eq!(message.response_code(), trust_dns_proto::op::ResponseCode::ServFail);
+        assert_eq!(serde_json::to_value(&handler.get_logs(1)[0]).unwrap()["client_protocol"], "TCP");
     }
 
     /// 关闭后监听循环必须真正退出
@@ -930,7 +920,7 @@ mod tests {
     /// 这里用「关闭后再查询不应再收到响应」来观测循环是否已退出。
     #[tokio::test]
     async fn releasing_listeners_stops_the_udp_loop() {
-        let mut server = DnsServer::new(shared_config(blocked_config()));
+        let mut server = DnsServer::new(shared_config(local_only_config()));
         // 监听循环以 running 标志为门控，测试里需显式进入运行态
         *server.running.lock().await = true;
 
@@ -960,6 +950,7 @@ mod tests {
         .expect("关闭前应收到响应")
         .expect("接收响应失败");
         assert!(len > 0);
+        assert_eq!(serde_json::to_value(&server.get_logs(1)[0]).unwrap()["client_protocol"], "UDP");
 
         server.release_listeners();
 

@@ -66,6 +66,33 @@ const SEARCH_DEBOUNCE = 300;
 
 export default function Logs() {
   const [logs, setLogs] = useState<DnsQueryLog[]>([]);
+  const [ipv4Domains, setIpv4Domains] = useState<Set<string> | null>(null);
+  const [ipv4Pending, setIpv4Pending] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void api.getConfig().then(({ proxy }) => {
+      if (active) setIpv4Domains(new Set(proxy.ipv4_only_domains));
+    }).catch((error) => {
+      if (active) setIpv4Feedback({ text: `读取 IPv4 专用域名失败：${error}`, error: true });
+    });
+    return () => { active = false; };
+  }, []);
+  const [ipv4Feedback, setIpv4Feedback] = useState<{ text: string; error: boolean } | null>(null);
+
+  const addIpv4OnlyDomain = async (domain: string) => {
+    setIpv4Pending(true);
+    setIpv4Feedback(null);
+    try {
+      const domains = await api.setIpv4OnlyDomain(domain, true);
+      setIpv4Domains(new Set(domains));
+      setIpv4Feedback({ text: `${domain} 已加入 IPv4 专用域名，可在 DNS 设置中移除。`, error: false });
+    } catch (error) {
+      setIpv4Feedback({ text: `添加失败：${error}`, error: true });
+    } finally {
+      setIpv4Pending(false);
+    }
+  };
   /** 输入框的实时值 */
   const [searchQuery, setSearchQuery] = useState("");
   /** 防抖后真正发往后端的关键字 */
@@ -252,14 +279,14 @@ export default function Logs() {
 
   // 导出当前页（导出内容与屏幕上看到的一致）
   const handleExport = () => {
-    const header = ["时间", "域名", "类型", "响应", "上游", "分组", "延迟", "状态"];
+    const header = ["时间", "域名", "类型", "客户端协议", "响应", "上游", "延迟", "状态"];
     const rows = logs.map((log) => [
       log.timestamp,
       log.domain,
       log.query_type,
+      log.client_protocol,
       log.response,
       log.upstream,
-      log.group || "-",
       `${log.latency_ms}ms`,
       dnsActionLabel(log.action),
     ]);
@@ -286,6 +313,11 @@ export default function Logs() {
 
   return (
     <div className="space-y-6">
+      {ipv4Feedback && (
+        <div role={ipv4Feedback.error ? "alert" : "status"} className="rounded-lg border p-3 text-sm">
+          {ipv4Feedback.text}
+        </div>
+      )}
       {/* 工具栏 */}
       <div className="bg-card rounded-xl border p-4 space-y-4">
         <div className="flex flex-col md:flex-row gap-4 items-center justify-between">
@@ -409,6 +441,9 @@ export default function Logs() {
                 <th className="text-left p-3 text-sm font-medium text-muted-foreground w-[8%]">
                   类型
                 </th>
+                <th scope="col" className="whitespace-nowrap text-left p-3 text-sm font-medium text-muted-foreground w-[10%]">
+                  客户端协议
+                </th>
                 <th className="text-left p-3 text-sm font-medium text-muted-foreground w-[18%]">
                   响应
                 </th>
@@ -417,9 +452,6 @@ export default function Logs() {
                     <Server className="w-4 h-4" />
                     上游
                   </div>
-                </th>
-                <th className="text-left p-3 text-sm font-medium text-muted-foreground w-[8%]">
-                  分组
                 </th>
                 <th className="text-left p-3 text-sm font-medium text-muted-foreground w-[7%]">
                   延迟
@@ -449,22 +481,36 @@ export default function Logs() {
                       {log.timestamp}
                     </td>
                     <td className="p-3 text-sm font-medium">
-                      <div className="truncate">{log.domain}</div>
+                      <div className="flex items-center gap-2">
+                        <span className="min-w-0 truncate" title={log.domain}>{log.domain}</span>
+                        {ipv4Domains?.has(log.domain.toLowerCase().replace(/\.$/, "")) ? (
+                          <span
+                            className="shrink-0 rounded border border-primary/40 bg-primary/15 px-1.5 text-xs font-semibold text-primary"
+                            title="此域名已设为仅 IPv4，可在 DNS 设置中移除"
+                          >
+                            已锁定 IPv4
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={!ipv4Domains || ipv4Pending || !log.domain}
+                            aria-label={`将 ${log.domain} 设为仅 IPv4`}
+                            onClick={() => void addIpv4OnlyDomain(log.domain)}
+                            className="shrink-0 rounded border px-1.5 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50"
+                          >
+                            仅 IPv4
+                          </button>
+                        )}
+                      </div>
                     </td>
                     <td className="p-3 text-sm whitespace-nowrap">
                       <span className="px-2 py-1 rounded bg-muted text-xs font-mono">
                         {log.query_type}
                       </span>
                     </td>
+                    <td className="p-3 text-xs font-mono">{log.client_protocol}</td>
                     <td className="p-3 text-sm font-mono truncate">{log.response}</td>
                     <td className="p-3 text-sm text-muted-foreground truncate">{log.upstream}</td>
-                    <td className="p-3 text-sm whitespace-nowrap">
-                      {log.group ? (
-                        <Badge variant={log.group === "domestic" ? "info" : log.group === "proxy" ? "orange" : "neutral"}>
-                          {log.group === "domestic" ? "直连" : log.group === "proxy" ? "代理" : log.group}
-                        </Badge>
-                      ) : "-"}
-                    </td>
                     <td className="p-3 text-sm whitespace-nowrap">
                       <span
                         className={`font-mono tabular-nums ${

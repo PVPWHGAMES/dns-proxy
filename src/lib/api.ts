@@ -2,8 +2,6 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type DnsProtocol = "udp" | "tcp" | "doh" | "dot";
 export type DnsStrategy = "sequential" | "fastest" | "load_balance" | "parallel";
-export type RuleType = "exact" | "wildcard" | "regex" | "blocklist";
-export type RuleAction = "forward" | "allow" | "block" | "block_null" | "block_nxdomain" | "cache";
 
 export interface DnsServer {
   name: string;
@@ -12,12 +10,6 @@ export interface DnsServer {
   enabled: boolean;
   protocol: DnsProtocol;
   doh_url?: string;
-  group: string;
-}
-
-export interface ServerGroup {
-  name: string;
-  description: string;
 }
 
 export interface ProxyConfig {
@@ -27,33 +19,11 @@ export interface ProxyConfig {
   cache_size: number;
   cache_ttl: number;
   block_ipv6: boolean;
-  default_group: string;
+  ipv4_only_domains: string[];
   /** 启动服务时把系统网卡 DNS 指向本代理，停止/退出时还原 */
   takeover_system_dns: boolean;
   /** DoH 主机名的引导解析服务器（系统 DNS 已指向本程序时不能再走系统解析器） */
   bootstrap_dns: string[];
-}
-
-export interface Rule {
-  name: string;
-  pattern: string;
-  rule_type: RuleType;
-  action: RuleAction;
-  target?: string;
-  enabled: boolean;
-  priority: number;
-}
-
-export type SubscriptionType = "blocklist" | "geosite";
-
-export interface Subscription {
-  name: string;
-  url: string;
-  enabled: boolean;
-  rules: string[];
-  last_updated?: string;
-  sub_type: SubscriptionType;
-  target_group?: string;
 }
 
 export interface LogConfig {
@@ -71,9 +41,6 @@ export interface EcsConfig {
 export interface AppConfig {
   proxy: ProxyConfig;
   upstream: DnsServer[];
-  rules: Rule[];
-  subscriptions: Subscription[];
-  subscription_update_interval: number;
   latency_test_interval: number;
   start_minimized: boolean;
   /** 应用界面字体 */
@@ -84,7 +51,6 @@ export interface AppConfig {
   dns_restart_interval_hours: number;
   log: LogConfig;
   strategy: DnsStrategy;
-  server_groups: ServerGroup[];
   ecs: EcsConfig;
 }
 
@@ -93,11 +59,11 @@ export interface DnsQueryLog {
   timestamp: string;
   domain: string;
   query_type: string;
+  client_protocol: "UDP" | "TCP";
   response: string;
   upstream: string;
   latency_ms: number;
   action: string;
-  group: string;
 }
 
 export interface DnsStats {
@@ -214,6 +180,10 @@ export const api = {
     return await invoke("save_config", { newConfig: config });
   },
 
+  async setIpv4OnlyDomain(domain: string, enabled: boolean): Promise<string[]> {
+    return await invoke("set_ipv4_only_domain", { domain, enabled });
+  },
+
   async saveAppSettings(config: AppConfig): Promise<void> {
     return await invoke("save_app_settings", { newConfig: config });
   },
@@ -275,10 +245,6 @@ export const api = {
 
   async getMemoryUsage(): Promise<MemoryInfo> {
     return await invoke("get_memory_usage");
-  },
-
-  async updateSubscriptions(): Promise<string> {
-    return await invoke("update_subscriptions");
   },
 
   async testDnsLatency(): Promise<DnsLatencyResult[]> {

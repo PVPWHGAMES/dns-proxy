@@ -7,18 +7,24 @@ pub mod server;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ClientProtocol {
+    Udp,
+    Tcp,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DnsQueryLog {
     pub id: u64,
     pub timestamp: String,
     pub domain: String,
     pub query_type: String,
+    pub client_protocol: ClientProtocol,
     pub response: String,
     pub upstream: String,
     pub latency_ms: u64,
     pub action: String,
-    #[serde(default)]
-    pub group: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

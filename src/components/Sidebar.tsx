@@ -1,9 +1,9 @@
 import { Link, useLocation } from "react-router-dom";
+import { version } from "../../package.json";
 import {
   LayoutDashboard,
   Settings,
   SlidersHorizontal,
-  ListFilter,
   FileText,
   Info,
 } from "lucide-react";
@@ -23,11 +23,6 @@ const navItems = [
     title: "应用设置",
     icon: SlidersHorizontal,
     path: "/app-settings",
-  },
-  {
-    title: "规则管理",
-    icon: ListFilter,
-    path: "/rules",
   },
   {
     title: "日志查看",
@@ -54,7 +49,7 @@ export default function Sidebar() {
           </div>
           <div>
             <h1 className="font-bold text-lg">果冻网络加速</h1>
-            <p className="text-xs text-muted-foreground">v1.2.7</p>
+            <p className="text-xs text-muted-foreground">v{version}</p>
           </div>
         </div>
       </div>

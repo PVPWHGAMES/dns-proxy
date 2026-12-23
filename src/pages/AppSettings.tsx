@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { Clock3, MonitorDown, Palette, Power, RefreshCw, Save, TimerReset } from "lucide-react";
 import { api, AppConfig } from "../lib/api";
-import { applyAppFont, FONT_OPTIONS, normalizeAppFont } from "../lib/font";
+import { applyAppFont, FONT_OPTIONS, importAppFont, listImportedFonts, normalizeAppFont } from "../lib/font";
 import MessageBanner from "../components/ui/MessageBanner";
 
 const MAX_STARTUP_DELAY_SECONDS = 3600;
@@ -12,6 +13,8 @@ export default function AppSettings() {
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [importingFont, setImportingFont] = useState(false);
+  const [importedFonts, setImportedFonts] = useState<Awaited<ReturnType<typeof listImportedFonts>>>([]);
   const [message, setMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   useEffect(() => {
@@ -31,7 +34,10 @@ export default function AppSettings() {
         setLoading(false);
       }
     };
-    load();
+    void load();
+    void listImportedFonts().then(setImportedFonts).catch((error) => {
+      setMessage({ type: "error", text: `读取本地字体失败：${error}` });
+    });
   }, []);
 
   const setNumber = (
@@ -47,8 +53,31 @@ export default function AppSettings() {
 
   const handleFontChange = (font: string) => {
     if (!config) return;
-    applyAppFont(font);
-    setConfig({ ...config, app_font: font });
+    void applyAppFont(font);
+    setConfig((current) => current && { ...current, app_font: font });
+  };
+
+  const handleFontImport = async () => {
+    setImportingFont(true);
+    setMessage(null);
+    try {
+      const payload = await invoke<ArrayBuffer | number[]>("pick_app_font");
+      const bytes = payload instanceof ArrayBuffer ? new Uint8Array(payload) : Uint8Array.from(payload);
+      if (!bytes.length) return;
+      if (bytes.length < 4) throw new Error("字体文件读取结果无效");
+      const nameLength = new DataView(bytes.buffer).getUint32(0);
+      const offset = 4 + nameLength;
+      if (!nameLength || offset > bytes.length) throw new Error("字体文件读取结果无效");
+      const name = new TextDecoder("utf-8").decode(bytes.subarray(4, offset));
+      const font = await importAppFont(new File([bytes.slice(offset)], name));
+      setImportedFonts((current) => [...current, font]);
+      handleFontChange(font.value);
+      setMessage({ type: "success", text: "字体已导入并预览。点击「保存应用设置」可在下次启动时继续使用。" });
+    } catch (error) {
+      setMessage({ type: "error", text: `字体导入失败：${error}` });
+    } finally {
+      setImportingFont(false);
+    }
   };
 
   const handleToggleAutostart = async () => {
@@ -153,13 +182,23 @@ export default function AppSettings() {
           <select
             id="app-font"
             value={config.app_font}
+            disabled={importingFont || saving}
             onChange={(event) => handleFontChange(event.target.value)}
             className="w-full max-w-sm px-3 py-2 border rounded-lg bg-background"
           >
-            {FONT_OPTIONS.map((option) => (
+            {[...FONT_OPTIONS, ...importedFonts].map((option) => (
               <option key={option.value} value={option.value}>{option.label}</option>
             ))}
           </select>
+          <div className="mt-3 space-y-2">
+            <button type="button" disabled={importingFont || saving} onClick={() => void handleFontImport()}
+              className="rounded-md border bg-background px-3 py-1.5 text-sm hover:bg-muted disabled:opacity-60">
+              {importingFont ? "正在选择或导入…" : "导入本地字体"}
+            </button>
+            <p className="text-xs text-muted-foreground">
+              支持 TTF、OTF、WOFF、WOFF2，单个文件最多 20 MB。仅在本机 DNSProxy 中使用。
+            </p>
+          </div>
         </div>
       </div>
 
@@ -189,7 +228,7 @@ export default function AppSettings() {
       <div className="flex justify-end">
         <button
           onClick={handleSave}
-          disabled={saving}
+          disabled={saving || importingFont}
           className="flex items-center gap-2 px-5 py-2.5 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-60"
         >
           {saving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}

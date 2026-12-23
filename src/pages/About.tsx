@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { version } from "../../package.json";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-shell";
 import {
@@ -17,19 +18,17 @@ interface UpdateInfo {
   has_update: boolean;
   current_version: string;
   latest_version: string;
-  release_url: string;
   release_notes: string;
   published_at: string;
-  installer_url: string;
-  installer_sha256: string;
+  /** 清单来源：自建源 / GitHub / 本地缓存 */
+  source: string;
 }
 
 export default function About() {
   const [checking, setChecking] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [downloading, setDownloading] = useState(false);
-  const [downloadMessage, setDownloadMessage] = useState<string | null>(null);
+
 
   const handleCheckUpdate = async () => {
     setChecking(true);
@@ -37,7 +36,8 @@ export default function About() {
     setUpdateInfo(null);
 
     try {
-      const info = await invoke<UpdateInfo>("check_update");
+      // 手动点击一律强制刷新，跳过缓存有效期
+      const info = await invoke<UpdateInfo>("check_update", { force: true });
       setUpdateInfo(info);
     } catch (err) {
       setError(String(err));
@@ -47,32 +47,11 @@ export default function About() {
   };
 
   const handleOpenRelease = async () => {
-    if (updateInfo?.release_url) {
-      try {
-        await open(updateInfo.release_url);
-      } catch {
-        window.open(updateInfo.release_url, "_blank");
-      }
-    }
-  };
-
-  const handleDownloadAndInstall = async () => {
-    if (!updateInfo || !updateInfo.installer_url) {
-      setDownloadMessage("未找到可用的安装包下载地址");
-      return;
-    }
-    setDownloading(true);
-    setDownloadMessage("正在下载安装包...");
+    const releases = "https://github.com/PVPWHGAMES/dns-proxy/releases";
     try {
-      await invoke<string>("download_and_install", {
-        url: updateInfo.installer_url,
-        sha256: updateInfo.installer_sha256,
-      });
-      setDownloadMessage("已启动安装程序，即将退出...");
-    } catch (err) {
-      setDownloadMessage("下载安装失败: " + String(err));
-    } finally {
-      setDownloading(false);
+      await open(releases);
+    } catch {
+      window.open(releases, "_blank", "noopener,noreferrer");
     }
   };
 
@@ -102,7 +81,7 @@ export default function About() {
           </div>
         </div>
         <h1 className="text-2xl font-bold mb-1">果冻网络加速</h1>
-        <p className="text-muted-foreground mb-3">版本 1.2.7</p>
+        <p className="text-muted-foreground mb-3">版本 {version}</p>
 
         {/* 检查更新按钮 */}
         <div className="mt-6">
@@ -156,6 +135,7 @@ export default function About() {
                       发布时间: {formatPublishedAt(updateInfo.published_at)}
                     </p>
                   )}
+                  <p className="text-muted-foreground">更新来源: {updateInfo.source}</p>
                 </div>
                 {updateInfo.release_notes && (
                   <div className="mt-3 p-3 bg-background/50 rounded text-sm text-left">
@@ -163,29 +143,12 @@ export default function About() {
                     <p className="whitespace-pre-wrap">{updateInfo.release_notes}</p>
                   </div>
                 )}
-                {downloadMessage && (
-                  <div className="mt-3 p-3 bg-background/50 rounded text-sm text-left">
-                    {downloadMessage}
-                  </div>
-                )}
-                <div className="mt-3 flex flex-wrap gap-2 justify-center">
-                  <button
-                    onClick={handleDownloadAndInstall}
-                    disabled={downloading || !updateInfo.installer_url}
-                    className="inline-flex items-center gap-2 px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    {downloading ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Download className="w-4 h-4" />
-                    )}
-                    {downloading ? "下载中..." : "下载并安装"}
-                  </button>
+                <div className="mt-3 flex justify-center">
                   <button
                     onClick={handleOpenRelease}
                     className="inline-flex items-center gap-2 px-4 py-2 border rounded-lg hover:bg-muted transition-colors"
                   >
-                    前往下载页面
+                    前往 GitHub 下载页面
                     <ExternalLink className="w-3 h-3" />
                   </button>
                 </div>
@@ -274,7 +237,6 @@ export default function About() {
             {[
               { name: "Tauri", url: "https://tauri.app/" },
               { name: "trust-dns", url: "https://github.com/bluejekyll/trust-dns" },
-              { name: "Loyalsoldier", url: "https://github.com/Loyalsoldier/v2ray-rules-dat" },
               { name: "React", url: "https://react.dev/" },
               { name: "Tailwind CSS", url: "https://tailwindcss.com/" },
               { name: "Lucide Icons", url: "https://lucide.dev/" },

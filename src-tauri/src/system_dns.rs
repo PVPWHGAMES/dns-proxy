@@ -49,6 +49,8 @@ impl AdapterDns {
 pub struct DnsSnapshot {
     pub taken_at: String,
     pub adapters: Vec<AdapterDns>,
+    #[serde(default)]
+    adapter_ids: std::collections::BTreeMap<u32, String>,
 }
 
 impl DnsSnapshot {
@@ -243,12 +245,14 @@ Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' -Erro
   # 纯 IPv6 网络没有 IPv4 地址，此时按默认网关判断仍算在用。
   if ($ipv4.Count -eq 0 -and $gateway.Count -eq 0) {{ return }}
   $raw = $_.DNSServerSearchOrder
+  $staticV4 = (Get-ItemProperty -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\' + $_.SettingID) -ErrorAction Stop).NameServer
   $alias = if ([string]::IsNullOrWhiteSpace([string]$_.Description)) {{ "接口 $i" }} else {{ [string]$_.Description }}
   $items += [pscustomobject]@{{
     if_index = $i
     alias    = $alias
-    v4_auto  = ($null -eq $raw)
-    v4       = if ($null -eq $raw) {{ '' }} else {{ ($raw -join ',') }}
+    adapter_id = [string]$_.SettingID
+    v4_auto  = [string]::IsNullOrWhiteSpace([string]$staticV4)
+    v4       = (([string]$staticV4 -split '[,\s]+') -join ',')
     # WMI 的 DNSServerSearchOrder 同时包含 IPv4/IPv6；IPv6 配置只用于残留检测。
     v6       = if ($null -eq $raw) {{ '' }} else {{ (@($raw | Where-Object {{ $_ -like '*:*' }}) -join ',') }}
   }}
@@ -261,6 +265,14 @@ Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' -Erro
     run_powershell(&script)?;
     let value = read_json_file(&out)?;
 
+    let adapter_ids = as_array(value["adapters"].clone())
+        .into_iter()
+        .filter_map(|item| {
+            let index = u32::try_from(item["if_index"].as_u64()?).ok()?;
+            let id = item["adapter_id"].as_str()?;
+            (!id.is_empty()).then(|| (index, id.to_owned()))
+        })
+        .collect();
     let mut adapters = parse_adapters(value)?;
 
     // 仍指向本机代理的网卡：走到这里说明内存与落盘都没有可用的还原记录
@@ -280,6 +292,7 @@ Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' -Erro
         detail = %DnsSnapshot {
             taken_at: String::new(),
             adapters: adapters.clone(),
+            adapter_ids: Default::default(),
         }
         .summary(),
         "已采集系统 DNS 配置"
@@ -288,6 +301,7 @@ Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' -Erro
     Ok(DnsSnapshot {
         taken_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         adapters,
+        adapter_ids,
     })
 }
 
@@ -297,13 +311,19 @@ fn run_plan_script(plan: &DnsSnapshot, body: &str) -> Result<(), String> {
     let result_file = temp_file("result.json");
     let _ = std::fs::remove_file(&result_file);
 
-    let plan_json = serde_json::to_string(plan).map_err(|e| format!("序列化计划失败: {}", e))?;
+    let adapters: Vec<_> = plan.adapters.iter().map(|adapter| serde_json::json!({
+        "if_index": adapter.if_index,
+        "alias": adapter.alias,
+        "v4_auto": adapter.v4.is_none(),
+        "v4": adapter.v4.as_deref().unwrap_or_default().join(","),
+    })).collect();
+    let plan_json = serde_json::json!({"adapters": adapters, "adapter_ids": plan.adapter_ids}).to_string();
     std::fs::write(&plan_file, plan_json).map_err(|e| format!("写入计划失败: {}", e))?;
 
     let script = format!(
         r#"
-$ErrorActionPreference = 'Continue'
-$plan = Get-Content -Raw -Encoding UTF8 '{plan}' | ConvertFrom-Json
+$ErrorActionPreference = 'Stop'
+$plan = Get-Content -LiteralPath '{plan}' -Raw -Encoding UTF8 | ConvertFrom-Json
 $ok = 0
 $fail = 0
 $skipped = @()
@@ -373,49 +393,46 @@ pub fn takeover(snapshot: &DnsSnapshot) -> Result<(), String> {
         return Err("没有可接管的在用网卡".to_string());
     }
 
-    let indices = snapshot
-        .adapters
-        .iter()
-        .map(|adapter| adapter.if_index.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-
     let body = format!(
         r#"
-foreach ($i in @({indices})) {{
+foreach ($a in @($plan.adapters)) {{
+  $i = [int]$a.if_index
+  $expected = [string]$plan.adapter_ids.PSObject.Properties[[string]$i].Value
+  $adapter = Get-CimInstance Win32_NetworkAdapterConfiguration -Filter "InterfaceIndex = $i" -ErrorAction Stop
+  if (!$expected -or [string]$adapter.SettingID -ne $expected) {{
+    $fail++
+    $msgs += "网卡身份无法验证: $i"
+    continue
+  }}
   try {{
-    Set-DnsClientServerAddress -InterfaceIndex ([int]$i) -ServerAddresses @('{v4}') -ErrorAction Stop
+    $dns = Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv4 -ErrorAction Stop
+    Set-DnsClientServerAddress -InputObject $dns -ServerAddresses @('{v4}') -ErrorAction Stop
     $ok++
   }} catch {{
-    # 旧版或精简 Windows 缺少 DnsClient 模块时，使用同一 WMI/CIM 接口回退。
-    $adapter = Get-CimInstance Win32_NetworkAdapterConfiguration -Filter "InterfaceIndex = $i" -ErrorAction SilentlyContinue
-    $result = if ($null -eq $adapter) {{ $null }} else {{
-      Invoke-CimMethod -InputObject $adapter -MethodName SetDNSServerSearchOrder -Arguments @{{ DNSServerSearchOrder = [string[]]@('{v4}', '{v6}') }} -ErrorAction SilentlyContinue
-    }}
-    if ($null -ne $result -and $result.ReturnValue -eq 0) {{ $ok++ }} else {{
-      $fail++
-      $code = if ($null -eq $result) {{ '未找到网卡' }} else {{ $result.ReturnValue }}
-      $msgs += ("index " + $i + ": " + $_.Exception.Message + "; WMI 返回 " + $code)
-    }}
+    $fail++
+    $msgs += ("index " + $i + ": " + $_.Exception.Message)
   }}
 }}
 "#,
-        indices = indices,
         v4 = LOCAL_V4,
-        v6 = LOCAL_V6
     );
 
     run_plan_script(snapshot, &body)
 }
 
 /// 按快照还原各网卡 DNS
-pub fn restore(snapshot: &DnsSnapshot) -> Result<(), String> {
-    let body = r#"
+fn restore_script() -> &'static str {
+    r#"
 # 网卡可能已被删除（例如移除了 Hyper-V 虚拟网卡）：跳过而不是算作失败，
 # 否则一个消失的索引会让整份快照永远清不掉，后续接管被永久阻断。
 $existing = @{}
-Get-CimInstance Win32_NetworkAdapterConfiguration -ErrorAction SilentlyContinue | ForEach-Object {
-  $existing[[int]$_.InterfaceIndex] = $true
+try {
+  Get-CimInstance Win32_NetworkAdapterConfiguration -ErrorAction Stop | ForEach-Object {
+    $existing[[int]$_.InterfaceIndex] = $_
+  }
+} catch {
+  $fail++
+  $msgs += ("读取网卡列表失败: " + $_.Exception.Message)
 }
 foreach ($a in @($plan.adapters)) {
   $index = [int]$a.if_index
@@ -423,42 +440,38 @@ foreach ($a in @($plan.adapters)) {
     $skipped += "index $index ($($a.alias))"
     continue
   }
+  $adapter = $existing[$index]
+  $expected = [string]$plan.adapter_ids.PSObject.Properties[[string]$index].Value
+  if ($expected -and [string]$adapter.SettingID -ne $expected) {
+    $skipped += "index $index (网卡已替换)"
+    continue
+  }
   try {
+    $dns = Get-DnsClientServerAddress -InterfaceIndex $index -AddressFamily IPv4 -ErrorAction Stop
+    $current = @($dns.ServerAddresses | Where-Object { $_ })
+    if ($current.Count -ne 1 -or $current[0] -ne '127.0.0.1') {
+      $skipped += "index $index (DNS 已变化)"
+      continue
+    }
     if ($a.v4_auto) {
-      Set-DnsClientServerAddress -InterfaceIndex $index -ResetServerAddresses -ErrorAction Stop
+      Set-DnsClientServerAddress -InputObject $dns -ResetServerAddresses -ErrorAction Stop
     } else {
       $servers = @($a.v4 -split ',' | Where-Object { $_ -ne '' })
-      if ($servers.Count -eq 0) {
-        Set-DnsClientServerAddress -InterfaceIndex $index -ResetServerAddresses -ErrorAction Stop
-      } else {
-        Set-DnsClientServerAddress -InterfaceIndex $index -ServerAddresses $servers -ErrorAction Stop
-      }
+      if ($servers.Count -eq 0) { throw '恢复快照缺少原静态 DNS' }
+      Set-DnsClientServerAddress -InputObject $dns -ServerAddresses $servers -ErrorAction Stop
     }
     $ok++
   } catch {
-    if ($a.v4_auto) {
-      $out = netsh interface ipv4 set dnsservers interface=$index source=dhcp 2>&1
-    } else {
-      $servers = @($a.v4 -split ',' | Where-Object { $_ -ne '' })
-      if ($servers.Count -eq 0) {
-        $out = netsh interface ipv4 set dnsservers interface=$index source=dhcp 2>&1
-      } else {
-        $out = netsh interface ipv4 set dnsservers interface=$index static $servers[0] primary 2>&1
-        for ($position = 1; $position -lt $servers.Count -and $LASTEXITCODE -eq 0; $position++) {
-          $out += netsh interface ipv4 add dnsservers interface=$index address=$servers[$position] index=($position + 1) 2>&1
-        }
-      }
-    }
-    if ($LASTEXITCODE -eq 0) { $ok++ } else {
-      $fail++
-      $msgs += "IPv4 $($a.if_index): $($_.Exception.Message); netsh: $out"
-    }
+    $fail++
+    $msgs += "IPv4 $($a.if_index): $($_.Exception.Message)"
   }
 
 }
-"#;
+"#
+}
 
-    run_plan_script(snapshot, body)
+pub fn restore(snapshot: &DnsSnapshot) -> Result<(), String> {
+    run_plan_script(snapshot, restore_script())
 }
 
 /// 落盘待还原快照，供异常退出后自愈
@@ -466,28 +479,159 @@ pub fn save_pending(snapshot: &DnsSnapshot) -> Result<(), String> {
     let path = pending_path();
     let json =
         serde_json::to_string_pretty(snapshot).map_err(|e| format!("序列化快照失败: {}", e))?;
-    std::fs::write(&path, json).map_err(|e| format!("写入 {} 失败: {}", path.display(), e))
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| format!("创建 DNS 恢复快照 {} 失败：{error}", path.display()))?;
+    file.write_all(json.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("写入 DNS 恢复快照 {} 失败：{error}", path.display()))
 }
 
 /// 读取待还原快照
-pub fn load_pending() -> Option<DnsSnapshot> {
+pub fn load_pending() -> Result<Option<DnsSnapshot>, String> {
     let path = pending_path();
-    if !path.exists() {
-        return None;
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("读取 DNS 恢复快照 {} 失败：{error}", path.display())),
+    };
+    serde_json::from_str(&content)
+        .map(Some)
+        .map_err(|error| format!("DNS 恢复快照 {} 无法解析：{error}", path.display()))
+}
+
+/// 清除待还原快照
+fn clear_pending() -> Result<(), String> {
+    match std::fs::remove_file(pending_path()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("清理 DNS 恢复快照失败：{error}")),
     }
-    let content = std::fs::read_to_string(&path).ok()?;
-    match serde_json::from_str::<DnsSnapshot>(&content) {
-        Ok(snapshot) => Some(snapshot),
-        Err(error) => {
-            warn!(path = %path.display(), %error, "待还原快照无法解析，忽略");
-            None
+}
+
+pub struct Watchdog(std::process::Child);
+
+impl Watchdog {
+    pub fn start() -> Result<Self, String> {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+            .args(["--dns-watchdog", &std::process::id().to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("启动 DNS 恢复进程失败：{e}"))?;
+        use std::io::Write;
+        child.stdin.as_mut().ok_or("恢复进程输入不可用")?
+            .write_all(b"\x01").map_err(|e| format!("恢复进程握手失败：{e}"))?;
+        let mut output = BufReader::new(child.stdout.take().ok_or("恢复进程输出不可用")?);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if output.read_line(&mut line).is_ok() {
+                let _ = sender.send(line);
+            }
+        });
+        match receiver.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(line) if line.trim() == "ready" => Ok(Self(child)),
+            Ok(line) if !line.trim().is_empty() => Err(line.trim().to_owned()),
+            _ => Err("DNS 恢复进程未确认接管，请检查恢复快照与网卡状态".to_owned()),
+        }
+    }
+
+    pub fn restore(&mut self) -> Result<(), String> {
+        drop(self.0.stdin.take());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Some(status) = self.0.try_wait().map_err(|e| e.to_string())? {
+                return if status.success() { Ok(()) } else { Err("恢复进程未完成还原，已保留快照".into()) };
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("恢复进程仍在处理，请稍后重试".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
 }
 
-/// 清除待还原快照
-pub fn clear_pending() {
-    let _ = std::fs::remove_file(pending_path());
+fn lock_recovery() -> Result<std::fs::File, String> {
+    let path = pending_path().with_extension("lock");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(path).map_err(|e| e.to_string())?;
+    file.try_lock().map_err(|e| format!("另一个 DNS 进程正在接管或恢复：{e:?}"))?;
+    Ok(file)
+}
+
+fn wait_for_parent(pid: u32) -> Result<windows::Win32::Foundation::HANDLE, String> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+    unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.map_err(|e| e.to_string())
+}
+
+pub fn watchdog_main() -> i32 {
+    use std::io::{Read, Write};
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    let result = (|| -> Result<(), String> {
+        let pid = std::env::args().nth(2).and_then(|s| s.parse::<u32>().ok()).ok_or("缺少主进程标识")?;
+        let parent = wait_for_parent(pid)?;
+        let _parent_guard = scope_handle::Owned(parent);
+        let mut byte = [0];
+        std::io::stdin().read_exact(&mut byte).map_err(|e| format!("未收到主进程握手：{e}"))?;
+        if byte != [1] {
+            return Err("恢复进程握手无效".into());
+        }
+        let (stop, stopped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut byte = [0];
+            let _ = std::io::stdin().read(&mut byte);
+            let _ = stop.send(());
+        });
+        let _lock = lock_recovery()?;
+        recover_pending_locked()?;
+        let snapshot = capture()?;
+        if stopped.try_recv().is_ok() || unsafe { WaitForSingleObject(parent, 0) } != WAIT_TIMEOUT {
+            return Err("主进程已退出，未接管 DNS".into());
+        }
+        save_pending(&snapshot)?;
+        if let Err(error) = takeover(&snapshot) {
+            return match recover_pending_locked() {
+                Ok(()) => Err(error),
+                Err(restore) => Err(format!("接管失败：{error}；恢复失败：{restore}")),
+            };
+        }
+        let _ = writeln!(std::io::stdout(), "ready");
+        loop {
+            if !matches!(stopped.recv_timeout(std::time::Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                break;
+            }
+            if unsafe { WaitForSingleObject(parent, 0) } == WAIT_OBJECT_0 {
+                break;
+            }
+        }
+        recover_pending_locked()
+    })();
+    return match result {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(std::io::stdout(), "{}", error.replace(['\r', '\n'], " "));
+            1
+        }
+    };
+
+    mod scope_handle {
+        use windows::Win32::Foundation::CloseHandle;
+        pub struct Owned(pub windows::Win32::Foundation::HANDLE);
+        impl Drop for Owned {
+            fn drop(&mut self) { let _ = unsafe { CloseHandle(self.0) }; }
+        }
+    }
 }
 
 /// 启动时自愈：上次异常退出留下的快照先还原掉
@@ -495,7 +639,12 @@ pub fn clear_pending() {
 /// 否则网卡 DNS 会一直停在 127.0.0.1，而代理进程已经不在，整机解析全废。
 /// 还原失败时保留快照并返回错误，由调用方决定是否继续接管。
 pub fn recover_pending() -> Result<(), String> {
-    let Some(snapshot) = load_pending() else {
+    let _lock = lock_recovery()?;
+    recover_pending_locked()
+}
+
+fn recover_pending_locked() -> Result<(), String> {
+    let Some(snapshot) = load_pending()? else {
         return Ok(());
     };
 
@@ -507,7 +656,7 @@ pub fn recover_pending() -> Result<(), String> {
 
     match restore(&snapshot) {
         Ok(()) => {
-            clear_pending();
+            clear_pending()?;
             info!("上次的 DNS 接管已恢复");
             Ok(())
         }
@@ -526,7 +675,66 @@ mod tests {
         DnsSnapshot {
             taken_at: "2026-01-01 00:00:00".to_string(),
             adapters,
+            adapter_ids: Default::default(),
         }
+    }
+
+    #[test]
+    fn watchdog_handle_observes_forced_exit_of_test_process() {
+        use std::process::Stdio;
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", "pause"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let handle = wait_for_parent(child.id()).unwrap();
+        let before = unsafe { WaitForSingleObject(handle, 0) };
+        child.kill().unwrap();
+        let after = unsafe { WaitForSingleObject(handle, 5000) };
+        let _ = child.wait();
+        unsafe { CloseHandle(handle) }.unwrap();
+        assert_eq!(before, WAIT_TIMEOUT);
+        assert_eq!(after, WAIT_OBJECT_0);
+    }
+
+    #[test]
+    fn recovery_preserves_changed_dns_and_reused_adapter_index() {
+        let mut snapshot = snapshot_with((1..=5).map(|if_index| AdapterDns {
+            if_index,
+            alias: format!("测试网卡 {if_index}"),
+            v4: (if_index != 2).then(|| vec!["192.168.0.1".into(), "192.168.0.2".into()]),
+            v6: Vec::new(),
+        }).collect());
+        snapshot.adapter_ids = (1..=5).map(|i| (i, format!("adapter-{i}"))).collect();
+        let stubs = r#"
+$writes = [System.Collections.Generic.List[string]]::new()
+function Get-CimInstance {
+  param($ClassName, $ErrorAction)
+  foreach ($i in 1..4) {
+    $id = if ($i -eq 4) { 'replacement' } else { "adapter-$i" }
+    [pscustomobject]@{ InterfaceIndex = $i; SettingID = $id }
+  }
+}
+function Get-DnsClientServerAddress {
+  param($InterfaceIndex, $AddressFamily, $ErrorAction)
+  $addresses = if ($InterfaceIndex -eq 3) { @('127.0.0.1', '9.9.9.9') } else { @('127.0.0.1') }
+  [pscustomobject]@{ Index = $InterfaceIndex; ServerAddresses = $addresses }
+}
+function Set-DnsClientServerAddress {
+  param($InputObject, $ServerAddresses, [switch]$ResetServerAddresses, $ErrorAction)
+  $writes.Add("$($InputObject.Index):$($ResetServerAddresses.IsPresent):$($ServerAddresses -join ',')")
+}
+"#;
+        let assertions = r#"
+if ($fail -ne 0 -or ($writes -join ';') -ne '1:False:192.168.0.1,192.168.0.2;2:True:') {
+  throw "恢复计划写入了错误的网卡或地址: $($writes -join ';')；$($msgs -join ';')"
+}
+"#;
+        run_plan_script(&snapshot, &format!("{stubs}\n{}\n{assertions}", restore_script())).unwrap();
     }
 
     #[test]

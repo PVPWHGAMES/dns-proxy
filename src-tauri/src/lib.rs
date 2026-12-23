@@ -3,6 +3,7 @@
 pub mod config;
 pub mod dns;
 mod system_dns;
+pub mod update;
 
 use config::AppConfig;
 use dns::server::DnsServer;
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use system_dns::DnsSnapshot;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State};
+use tauri::{Manager, State};
 use tokio::sync::Mutex;
 use tracing_subscriber::prelude::*;
 
@@ -30,7 +31,7 @@ pub struct AppState {
     ///
     /// 用标准库互斥锁而不是 tokio 的：退出事件处理器是同步上下文，
     /// 那里必须能不带 async 直接完成还原，否则进程退出后网卡仍指向 127.0.0.1。
-    dns_snapshot: Arc<std::sync::Mutex<Option<DnsSnapshot>>>,
+    dns_snapshot: Arc<std::sync::Mutex<TakeoverState>>,
 }
 
 /// 取共享配置的锁，中毒时沿用内部数据
@@ -42,106 +43,151 @@ fn lock_config(config: &std::sync::Mutex<AppConfig>) -> std::sync::MutexGuard<'_
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 取锁并在中毒时沿用内部数据：这里保存的是还原所需的唯一凭据，
-/// 因为一次 panic 就丢弃快照会让系统 DNS 永久回不去。
+#[derive(Default)]
+struct TakeoverState {
+    snapshot: Option<DnsSnapshot>,
+    watchdog: Option<system_dns::Watchdog>,
+}
+
+#[doc(hidden)]
+pub fn run_dns_watchdog() -> i32 {
+    system_dns::watchdog_main()
+}
+
+/// 取锁并在中毒时沿用内部数据。
 fn lock_snapshot(
-    slot: &std::sync::Mutex<Option<DnsSnapshot>>,
-) -> std::sync::MutexGuard<'_, Option<DnsSnapshot>> {
+    slot: &std::sync::Mutex<TakeoverState>,
+) -> std::sync::MutexGuard<'_, TakeoverState> {
     slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 按需接管或还原系统 DNS
-///
-/// 接管成功才记录快照；还原依据快照而不是「一律重置为 DHCP」，
-/// 否则会抹掉用户手工配置的静态 DNS。
-/// 还原失败时保留快照与落盘记录，留给下次启动重试 —— 凭据一丢就再也回不去了。
 fn sync_dns_takeover(
-    slot: &std::sync::Mutex<Option<DnsSnapshot>>,
+    slot: &std::sync::Mutex<TakeoverState>,
     enabled: bool,
 ) -> Result<String, String> {
     let mut guard = lock_snapshot(slot);
-
     if enabled {
-        if guard.is_some() {
-            return Ok("系统 DNS 已处于接管状态".to_string());
+        if guard.watchdog.is_some() {
+            return Err("上一次接管尚未结束，请先还原系统 DNS".into());
         }
-
-        // 采集前先还清上一次的欠账：落盘记录里存的是上一份原始配置，
-        // 若直接采集覆盖，原始配置就永久丢失（网卡此刻未必在用，采集不到它）
-        system_dns::recover_pending()
-            .map_err(|error| format!("上次的系统 DNS 接管还没还回去，已中止本次接管：{}", error))?;
-
-        let captured = system_dns::capture()?;
-        if captured.adapters.is_empty() {
-            return Err("没有找到在用的网卡，未接管系统 DNS".to_string());
-        }
-
-        // 先落盘再做改动：中途崩溃也能在下次启动时还原
-        system_dns::save_pending(&captured)?;
-
-        if let Err(error) = system_dns::takeover(&captured) {
-            // 可能只改成功一部分，回滚一次再报错，避免留下半接管状态
-            match system_dns::restore(&captured) {
-                Ok(()) => system_dns::clear_pending(),
-                // 回滚没成功说明网卡可能还停在 127.0.0.1，保留快照让下次启动自愈
-                Err(rollback_error) => tracing::error!(
-                    %rollback_error,
-                    "接管失败且回滚未成功，已保留待还原快照以便下次启动自愈"
-                ),
-            }
-            return Err(error);
-        }
-
-        let summary = captured.summary();
-        *guard = Some(captured);
-        Ok(summary)
+        let watchdog = system_dns::Watchdog::start()?;
+        guard.watchdog = Some(watchdog);
+        guard.snapshot = system_dns::load_pending()?;
+        Ok("系统 DNS 已接管".into())
     } else {
-        // 内存里没有快照时回退到落盘记录：上次被强杀留下的接管只有文件还留着原始配置
-        let captured = match guard.take() {
-            Some(captured) => captured,
-            None => match system_dns::load_pending() {
-                Some(pending) => pending,
-                None => return Ok("系统 DNS 未被接管".to_string()),
-            },
-        };
-
-        match system_dns::restore(&captured) {
-            Ok(()) => {
-                system_dns::clear_pending();
-                Ok("系统 DNS 已还原".to_string())
+        if let Some(watchdog) = guard.watchdog.as_mut() {
+            if let Err(error) = watchdog.restore() {
+                // 子进程若已退出，允许通过同一把跨进程锁重新尝试落盘恢复。
+                system_dns::recover_pending().map_err(|retry| format!("{error}；{retry}"))?;
             }
-            Err(error) => {
-                // 还原失败就把快照放回去、并保留落盘记录：
-                // 只删记录不留凭据，网卡会永久停在 127.0.0.1，谁都救不回来
-                *guard = Some(captured);
-                Err(error)
-            }
+            guard.watchdog = None;
         }
+        system_dns::recover_pending()?;
+        guard.snapshot = None;
+        Ok("系统 DNS 已还原".into())
     }
 }
 
-/// 停止服务或退出时归还系统 DNS，失败只告警不阻断流程
-fn release_dns_takeover(slot: &std::sync::Mutex<Option<DnsSnapshot>>) {
-    if let Err(error) = sync_dns_takeover(slot, false) {
-        tracing::error!(%error, "还原系统 DNS 失败，请手动检查网卡 DNS 设置");
+/// 仅回环标准 DNS 监听可用于 Windows 网卡接管。
+fn validate_takeover_listener(config: &AppConfig) -> Result<(), String> {
+    let proxy = &config.proxy;
+    if proxy.listen_address != "127.0.0.1" || proxy.listen_port != 53 || proxy.protocol != "both" {
+        return Err("接管系统 DNS 需要监听 127.0.0.1:53，并启用 UDP + TCP".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn system_takeover_rejects_flowz_listener() {
+        let mut config = AppConfig::default();
+        config.proxy.listen_address = "127.0.0.1".into();
+        config.proxy.protocol = "both".into();
+        config.proxy.listen_port = 53;
+        assert!(super::validate_takeover_listener(&config).is_ok());
+        config.proxy.listen_port = 5353;
+        assert!(super::validate_takeover_listener(&config).is_err());
+        config.proxy.listen_port = 53;
+        config.proxy.protocol = "udp".into();
+        assert!(super::validate_takeover_listener(&config).is_err());
     }
 }
 
-/// 完整重启 DNS 服务：先还原系统 DNS，再释放服务运行态，启动成功后重新接管。
-async fn restart_dns_service(state: &AppState) -> Result<(), String> {
-    release_dns_takeover(&state.dns_snapshot);
-
-    {
-        let mut server = state.server.lock().await;
-        server.stop().await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        server.start().await.map_err(|error| error.to_string())?;
-    }
-
-    if lock_config(&state.config).proxy.takeover_system_dns {
+async fn start_dns_service(state: &AppState, server: &mut DnsServer) -> Result<(), String> {
+    let takeover = {
+        let config = lock_config(&state.config);
+        if config.proxy.takeover_system_dns {
+            validate_takeover_listener(&config)?;
+        }
+        config.proxy.takeover_system_dns
+    };
+    server.start().await.map_err(|error| error.to_string())?;
+    if takeover && lock_snapshot(&state.dns_snapshot).snapshot.is_none() {
+        let probe_domain = "www.example.com";
+        let address = "127.0.0.1:53".parse().unwrap();
+        probe_dns_listener(address, probe_domain).await?;
         sync_dns_takeover(&state.dns_snapshot, true)?;
     }
     Ok(())
+}
+
+async fn probe_dns_listener(address: std::net::SocketAddr, domain: &str) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use trust_dns_proto::op::{Message, MessageType, ResponseCode};
+    use trust_dns_proto::serialize::binary::BinDecodable;
+
+    let query = build_dns_query(domain);
+    let check = |reply: &[u8]| -> anyhow::Result<()> {
+        let sent = Message::from_bytes(&query)?;
+        let response = Message::from_bytes(reply)?;
+        anyhow::ensure!(response.id() == sent.id()
+            && response.message_type() == MessageType::Response
+            && response.queries() == sent.queries()
+            && response.response_code() == ResponseCode::NoError
+            && !response.truncated()
+            && response.answers().iter().any(|record| record.record_type() == trust_dns_proto::rr::RecordType::A),
+            "未收到有效的 A 记录应答");
+        Ok(())
+    };
+    let udp = async {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        socket.connect(address).await?;
+        socket.send(&query).await?;
+        let mut reply = [0; 4096];
+        let size = socket.recv(&mut reply).await?;
+        check(&reply[..size])
+    };
+    let tcp = async {
+        let mut socket = tokio::net::TcpStream::connect(address).await?;
+        socket.write_u16(query.len() as u16).await?;
+        socket.write_all(&query).await?;
+        let mut reply = vec![0; socket.read_u16().await? as usize];
+        socket.read_exact(&mut reply).await?;
+        check(&reply)
+    };
+    let deadline = std::time::Duration::from_secs(8);
+    let (udp, tcp) = tokio::join!(tokio::time::timeout(deadline, udp), tokio::time::timeout(deadline, tcp));
+    for (protocol, outcome) in [("UDP", udp), ("TCP", tcp)] {
+        match outcome {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => return Err(format!("{protocol} DNS 自检失败，未接管网卡：{error}")),
+            Err(_) => return Err(format!("{protocol} DNS 自检超时，未接管网卡")),
+        }
+    }
+    Ok(())
+}
+
+async fn restart_dns_service(state: &AppState) -> Result<(), String> {
+    let mut server = state.server.lock().await;
+    if !server.is_running().await {
+        return Ok(());
+    }
+    sync_dns_takeover(&state.dns_snapshot, false)?;
+    server.stop().await;
+    start_dns_service(state, &mut server).await
 }
 
 #[tauri::command]
@@ -151,41 +197,103 @@ async fn get_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
 }
 
 #[tauri::command]
-async fn save_config(state: State<'_, AppState>, new_config: AppConfig) -> Result<(), String> {
-    let takeover_enabled = new_config.proxy.takeover_system_dns;
-
-    {
-        // 就地更新共享配置：服务器与处理器持有的是同一个实例，不需要再各同步一次
-        let mut config = lock_config(&state.config);
-        *config = new_config;
-        config.save().map_err(|e| e.to_string())?;
+async fn save_config(state: State<'_, AppState>, mut new_config: AppConfig) -> Result<(), String> {
+    if new_config.proxy.takeover_system_dns {
+        validate_takeover_listener(&new_config)?;
+    }
+    let mut server = state.server.lock().await;
+    // 列表单独即时保存，不让旧版设置表单覆盖日志页的变更。
+    new_config.proxy.ipv4_only_domains = lock_config(&state.config).proxy.ipv4_only_domains.clone();
+    sync_dns_takeover(&state.dns_snapshot, false)?;
+    if !server.is_running().await {
+        new_config.save().map_err(|error| error.to_string())?;
+        *lock_config(&state.config) = new_config;
+        return Ok(());
     }
 
-    // 重启服务器以应用新配置。配置已通过 Arc<Mutex<AppConfig>> 就地更新，
-    // 服务器与 DnsHandler 会直接读到新值，因此只停再起，不重建实例 ——
-    // 重建会构造全新的 DnsHandler，导致统计、日志等运行态数据全部归零。
-    let was_running = {
-        let mut server = state.server.lock().await;
-        let was_running = server.is_running().await;
-        if was_running {
-            server.stop().await;
-            // 等待端口释放
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        }
-        if was_running {
-            server.start().await.map_err(|e| e.to_string())?;
-        }
-        was_running
+    server.stop().await;
+    let old_config = std::mem::replace(&mut *lock_config(&state.config), new_config);
+    server.clear_cache();
+    let applied = match start_dns_service(&state, &mut server).await {
+        Ok(()) => lock_config(&state.config).save().map_err(|error| error.to_string()),
+        Err(error) => Err(error),
     };
-
-    // 接管状态跟随配置：服务在跑才需要接管，停了就还回去
-    if was_running {
-        sync_dns_takeover(&state.dns_snapshot, takeover_enabled)?;
-    } else {
-        release_dns_takeover(&state.dns_snapshot);
+    if let Err(error) = applied {
+        sync_dns_takeover(&state.dns_snapshot, false)
+            .map_err(|restore| format!("配置未保存：{error}；网卡还原失败，已保留当前监听和恢复快照：{restore}"))?;
+        server.stop().await;
+        *lock_config(&state.config) = old_config;
+        server.clear_cache();
+        return match start_dns_service(&state, &mut server).await {
+            Ok(()) => Err(format!("配置未保存，已恢复原服务：{error}")),
+            Err(rollback) => Err(format!("配置未保存：{error}；原服务恢复失败：{rollback}")),
+        };
     }
-
     Ok(())
+}
+
+#[tauri::command]
+async fn set_ipv4_only_domain(
+    state: State<'_, AppState>,
+    domain: String,
+    enabled: bool,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let trimmed = domain.trim();
+    let domain = trimmed.strip_suffix('.').unwrap_or(trimmed).to_ascii_lowercase();
+    if domain.len() > 253 || domain.parse::<std::net::IpAddr>().is_ok()
+        || !domain.split('.').all(|label| {
+            !label.is_empty() && label.len() <= 63
+                && !label.starts_with('-') && !label.ends_with('-')
+                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return Err("请输入精确域名，不要填写 IP、网址或通配符；国际化域名请使用 Punycode".into());
+    }
+    let _server = state.server.lock().await;
+    let mut config = lock_config(&state.config);
+    let mut next = config.clone();
+    let changed = if enabled {
+        next.proxy.ipv4_only_domains.insert(domain)
+    } else {
+        next.proxy.ipv4_only_domains.remove(&domain)
+    };
+    if changed {
+        next.save().map_err(|error| error.to_string())?;
+        *config = next;
+    }
+    Ok(config.proxy.ipv4_only_domains.clone())
+}
+
+#[tauri::command]
+async fn pick_app_font(window: tauri::WebviewWindow) -> Result<tauri::ipc::Response, String> {
+    use std::io::Read;
+    use tauri_plugin_dialog::DialogExt;
+
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    window.dialog().file()
+        .set_parent(&window)
+        .set_title("选择本地字体")
+        .add_filter("字体文件", &["ttf", "otf", "woff", "woff2"])
+        .pick_file(move |selected| { let _ = sender.send(selected); });
+    let Some(selected) = receiver.await.map_err(|_| "文件选择窗口未返回结果")? else {
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+    };
+    let path = selected.into_path().map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        const LIMIT: u64 = 20 * 1024 * 1024;
+        let name = path.file_name().ok_or("无法读取字体文件名")?.to_string_lossy();
+        let file = std::fs::File::open(&path).map_err(|error| format!("打开字体文件失败：{error}"))?;
+        let mut data = Vec::new();
+        // 二进制响应以四字节文件名长度开头，避免把字体转换成 JSON 整数数组。
+        data.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        data.extend_from_slice(name.as_bytes());
+        let bytes_read = file.take(LIMIT + 1).read_to_end(&mut data)
+            .map_err(|error| format!("读取字体文件失败：{error}"))?;
+        if bytes_read as u64 > LIMIT {
+            return Err("字体文件不得超过 20 MB".into());
+        }
+        Ok(tauri::ipc::Response::new(data))
+    }).await.map_err(|error| error.to_string())?
 }
 
 /// 仅保存桌面应用自身行为，不重启 DNS 服务。
@@ -204,25 +312,15 @@ async fn save_app_settings(
 
 #[tauri::command]
 async fn start_server(state: State<'_, AppState>) -> Result<(), String> {
-    {
-        let mut server = state.server.lock().await;
-        server.start().await.map_err(|e| e.to_string())?;
-    }
-
-    let takeover = lock_config(&state.config).proxy.takeover_system_dns;
-    if takeover {
-        sync_dns_takeover(&state.dns_snapshot, true)?;
-    }
-    Ok(())
+    let mut server = state.server.lock().await;
+    start_dns_service(&state, &mut server).await
 }
 
 #[tauri::command]
 async fn stop_server(state: State<'_, AppState>) -> Result<(), String> {
-    {
-        let mut server = state.server.lock().await;
-        server.stop().await;
-    }
-    release_dns_takeover(&state.dns_snapshot);
+    let mut server = state.server.lock().await;
+    sync_dns_takeover(&state.dns_snapshot, false)?;
+    server.stop().await;
     Ok(())
 }
 
@@ -243,9 +341,9 @@ async fn get_dns_takeover_status(state: State<'_, AppState>) -> Result<DnsTakeov
     let enabled = lock_config(&state.config).proxy.takeover_system_dns;
     let guard = lock_snapshot(&state.dns_snapshot);
     Ok(DnsTakeoverStatus {
-        active: guard.is_some(),
-        detail: guard.as_ref().map(DnsSnapshot::summary).unwrap_or_default(),
-        adapters: guard
+        active: guard.snapshot.is_some(),
+        detail: guard.snapshot.as_ref().map(DnsSnapshot::summary).unwrap_or_default(),
+        adapters: guard.snapshot
             .as_ref()
             .map(|snapshot| snapshot.adapters.clone())
             .unwrap_or_default(),
@@ -256,6 +354,7 @@ async fn get_dns_takeover_status(state: State<'_, AppState>) -> Result<DnsTakeov
 /// 手动还原系统 DNS（界面上的兜底入口）
 #[tauri::command]
 async fn restore_system_dns(state: State<'_, AppState>) -> Result<String, String> {
+    let _server = state.server.lock().await;
     sync_dns_takeover(&state.dns_snapshot, false)
 }
 
@@ -387,14 +486,6 @@ fn get_memory_usage() -> Result<MemoryInfo, String> {
     })
 }
 
-#[tauri::command]
-async fn update_subscriptions(state: State<'_, AppState>) -> Result<String, String> {
-    let server = state.server.lock().await;
-    server.update_subscriptions().await;
-    // 配置是服务器与界面共享的同一个实例，处理器更新后这里直接可见，无需再同步一次
-    Ok("订阅已更新".to_string())
-}
-
 #[derive(serde::Serialize, Clone)]
 struct DnsLatencyResult {
     name: String,
@@ -435,19 +526,6 @@ async fn get_latency_results(
     let results = state.latency_results.lock().await.clone();
     let last_test = state.latency_last_test.lock().await.clone();
     Ok((results, last_test))
-}
-
-/// 检查更新信息
-#[derive(serde::Serialize, Clone)]
-struct UpdateInfo {
-    has_update: bool,
-    current_version: String,
-    latest_version: String,
-    release_url: String,
-    release_notes: String,
-    published_at: String,
-    installer_url: String,
-    installer_sha256: String,
 }
 
 /// 检查程序是否已注册开机自启动（计划任务）
@@ -498,271 +576,6 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
             .output();
     }
     Ok(())
-}
-
-const RELEASE_CACHE_TTL_SECS: u64 = 60 * 60;
-
-#[tauri::command]
-async fn check_update() -> Result<UpdateInfo, String> {
-    let current_version = env!("CARGO_PKG_VERSION").to_string();
-    let cache_path = release_cache_path();
-    if let Some((fetched_at, release)) = read_release_cache(&cache_path) {
-        if fetched_at
-            .elapsed()
-            .map(|age| age.as_secs() < RELEASE_CACHE_TTL_SECS)
-            .unwrap_or(false)
-        {
-            return build_update_info(&current_version, &release);
-        }
-    }
-
-    // 请求 GitHub API 最新发布页（支持系统代理）
-    let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent("dns-proxy")
-        .danger_accept_invalid_certs(false);
-
-    // 尝试使用系统代理
-    if let Ok(proxy_url) = std::env::var("HTTP_PROXY").or_else(|_| std::env::var("http_proxy")) {
-        if let Ok(proxy) = reqwest::Proxy::http(&proxy_url) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    if let Ok(proxy_url) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
-        if let Ok(proxy) = reqwest::Proxy::https(&proxy_url) {
-            builder = builder.proxy(proxy);
-        }
-    }
-
-    let client = builder
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
-
-    let response = client
-        .get("https://api.github.com/repos/PVPWHGAMES/dns-proxy/releases/latest")
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .await
-        .map_err(|e| format!("请求 GitHub API 失败，请检查网络连接或代理设置: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub API 返回错误: {}", response.status()));
-    }
-    let release: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("解析 GitHub 响应失败: {}", e))?;
-    write_release_cache(&cache_path, &release);
-    build_update_info(&current_version, &release)
-}
-
-fn release_cache_path() -> std::path::PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("dns-proxy")
-        .join("github-release-latest.json")
-}
-
-fn read_release_cache(
-    path: &std::path::Path,
-) -> Option<(std::time::SystemTime, serde_json::Value)> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let release = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    Some((modified, release))
-}
-
-fn write_release_cache(path: &std::path::Path, release: &serde_json::Value) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(content) = serde_json::to_string(release) {
-        let _ = std::fs::write(path, content);
-    }
-}
-
-fn build_update_info(
-    current_version: &str,
-    release: &serde_json::Value,
-) -> Result<UpdateInfo, String> {
-    let latest_version = release["tag_name"]
-        .as_str()
-        .ok_or_else(|| "GitHub 响应缺少 tag_name".to_string())?
-        .trim_start_matches('v')
-        .to_string();
-    let release_url = release["html_url"].as_str().unwrap_or_default().to_string();
-    let release_notes = release["body"].as_str().unwrap_or("无更新说明").to_string();
-    let published_at = release["published_at"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let asset = release["assets"].as_array().and_then(|assets| {
-        assets.iter().find(|asset| {
-            asset["name"]
-                .as_str()
-                .map(|name| name.to_ascii_lowercase().ends_with(".exe"))
-                .unwrap_or(false)
-        })
-    });
-    let installer_url = asset
-        .and_then(|a| a["browser_download_url"].as_str())
-        .unwrap_or_default()
-        .to_string();
-    let installer_sha256 = asset
-        .and_then(|a| a["digest"].as_str())
-        .unwrap_or_default()
-        .trim_start_matches("sha256:")
-        .to_string();
-
-    Ok(UpdateInfo {
-        has_update: compare_versions(current_version, &latest_version),
-        current_version: current_version.to_string(),
-        latest_version,
-        release_url,
-        release_notes,
-        published_at,
-        installer_url,
-        installer_sha256,
-    })
-}
-
-/// 比较版本号，如果 latest > current 返回 true
-fn compare_versions(current: &str, latest: &str) -> bool {
-    let parse_version =
-        |v: &str| -> Vec<u32> { v.split('.').filter_map(|s| s.parse().ok()).collect() };
-
-    let current_parts = parse_version(current);
-    let latest_parts = parse_version(latest);
-
-    for i in 0..std::cmp::max(current_parts.len(), latest_parts.len()) {
-        let c = current_parts.get(i).copied().unwrap_or(0);
-        let l = latest_parts.get(i).copied().unwrap_or(0);
-        if l > c {
-            return true;
-        }
-        if l < c {
-            return false;
-        }
-    }
-
-    false
-}
-
-#[cfg(test)]
-mod update_tests {
-    use super::build_update_info;
-    use serde_json::json;
-
-    #[test]
-    fn parses_release_fields_and_exe_asset_from_api_response() {
-        let release = json!({
-            "tag_name": "v1.2.3",
-            "html_url": "https://github.com/PVPWHGAMES/dns-proxy/releases/tag/v1.2.3",
-            "body": "修复 DNS 缓存问题",
-            "published_at": "2026-01-01T00:00:00Z",
-            "assets": [{
-                "name": "DNS Proxy_1.2.3_x64-setup.exe",
-                "browser_download_url": "https://github.com/PVPWHGAMES/dns-proxy/releases/download/v1.2.3/setup.exe",
-                "digest": "sha256:abc123"
-            }]
-        });
-
-        let info = build_update_info("1.2.2", &release).expect("应解析发布信息");
-        assert!(info.has_update);
-        assert_eq!(info.latest_version, "1.2.3");
-        assert_eq!(info.release_notes, "修复 DNS 缓存问题");
-        assert_eq!(
-            info.installer_url,
-            "https://github.com/PVPWHGAMES/dns-proxy/releases/download/v1.2.3/setup.exe"
-        );
-        assert_eq!(info.installer_sha256, "abc123");
-    }
-
-    #[test]
-    fn rejects_release_without_tag_name() {
-        let release = json!({"html_url": "https://github.com/example"});
-        assert!(build_update_info("1.2.2", &release).is_err());
-    }
-}
-
-/// 下载安装包、校验 SHA256，校验通过后启动 NSIS 安装器并退出当前程序
-#[tauri::command]
-async fn download_and_install(
-    app: AppHandle,
-    url: String,
-    sha256: String,
-) -> Result<String, String> {
-    if url.is_empty() {
-        return Err("安装包下载地址为空".to_string());
-    }
-
-    // 复用与 check_update 一致的系统代理配置
-    let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .user_agent("dns-proxy")
-        .danger_accept_invalid_certs(false);
-    if let Ok(proxy_url) = std::env::var("HTTP_PROXY").or_else(|_| std::env::var("http_proxy")) {
-        if let Ok(proxy) = reqwest::Proxy::http(&proxy_url) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    if let Ok(proxy_url) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
-        if let Ok(proxy) = reqwest::Proxy::https(&proxy_url) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    let client = builder
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
-
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("下载安装包失败，请检查网络连接或代理设置: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("下载安装包失败: HTTP {}", response.status()));
-    }
-
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| format!("读取安装包数据失败: {}", e))?;
-
-    // SHA256 校验
-    if !sha256.is_empty() {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        let computed = format!("{:x}", hasher.finalize());
-        if !computed.eq_ignore_ascii_case(&sha256) {
-            return Err(format!(
-                "安装包校验失败：期望 {}，实际 {}",
-                sha256, computed
-            ));
-        }
-    }
-
-    // 写入缓存目录
-    let file_name = url
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("dns-proxy-update.exe");
-    let cache_dir = dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("dns-proxy");
-    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("创建下载目录失败: {}", e))?;
-    let installer_path = cache_dir.join(file_name);
-    std::fs::write(&installer_path, &bytes).map_err(|e| format!("写入安装包失败: {}", e))?;
-
-    // 启动 NSIS 安装器，成功后退出当前程序
-    std::process::Command::new(&installer_path)
-        .spawn()
-        .map_err(|e| format!("启动安装程序失败: {}", e))?;
-
-    app.exit(0);
-
-    Ok("安装程序已启动".to_string())
 }
 
 async fn run_latency_test(servers: &[crate::config::DnsServer]) -> Vec<DnsLatencyResult> {
@@ -1059,7 +872,7 @@ pub fn run() {
         config: shared_config,
         latency_results: latency_results.clone(),
         latency_last_test: latency_last_test.clone(),
-        dns_snapshot: Arc::new(std::sync::Mutex::new(None)),
+        dns_snapshot: Arc::new(std::sync::Mutex::new(TakeoverState::default())),
     };
 
     // 上次异常退出可能把网卡 DNS 留在 127.0.0.1，先自愈再启动服务
@@ -1070,6 +883,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .setup(move |app| {
             // 创建系统托盘菜单
@@ -1104,14 +918,11 @@ pub fn run() {
                     let id = event.id().as_ref();
                     match id {
                         "restart_dns" => {
-                            let state = app.state::<AppState>();
-                            let server = state.server.clone();
+                            let app = app.clone();
                             tauri::async_runtime::spawn(async move {
-                                let mut server = server.lock().await;
-                                server.stop().await;
-                                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                                if let Err(e) = server.start().await {
-                                    tracing::error!("重启 DNS 服务失败: {}", e);
+                                let state = app.state::<AppState>();
+                                if let Err(error) = restart_dns_service(&state).await {
+                                    tracing::error!(%error, "重启 DNS 服务失败");
                                 }
                             });
                         }
@@ -1186,24 +997,10 @@ pub fn run() {
                 }
                 let state = app_handle_startup.state::<AppState>();
 
-                {
-                    let mut server = state.server.lock().await;
-                    if let Err(e) = server.start().await {
-                        tracing::error!("自动启动DNS服务失败: {}", e);
-                        return;
-                    }
-                    tracing::info!("DNS服务已自动启动");
-                }
-
-                // 服务起来之后再把系统 DNS 指过来，顺序反了会有一段解析真空
-                let takeover = lock_config(&state.config).proxy.takeover_system_dns;
-                if takeover {
-                    match sync_dns_takeover(&state.dns_snapshot, true) {
-                        Ok(detail) => tracing::info!(detail = %detail, "系统 DNS 已接管"),
-                        Err(error) => {
-                            tracing::error!(%error, "接管系统 DNS 失败，本机解析仍走原 DNS")
-                        }
-                    }
+                let mut server = state.server.lock().await;
+                match start_dns_service(&state, &mut server).await {
+                    Ok(()) => tracing::info!("DNS 服务已自动启动"),
+                    Err(error) => tracing::error!(%error, "自动启动 DNS 服务失败"),
                 }
             });
 
@@ -1358,7 +1155,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            set_ipv4_only_domain,
             save_app_settings,
+            pick_app_font,
             start_server,
             stop_server,
             get_server_status,
@@ -1368,7 +1167,6 @@ pub fn run() {
             get_logs_page,
             clear_logs,
             clear_cache,
-            update_subscriptions,
             get_traffic_stats,
             get_cache_stats,
             get_pool_stats,
@@ -1376,8 +1174,7 @@ pub fn run() {
             restore_system_dns,
             test_dns_latency,
             get_latency_results,
-            check_update,
-            download_and_install,
+            update::check_update,
             get_memory_usage,
             is_autostart_enabled,
             set_autostart
@@ -1388,12 +1185,20 @@ pub fn run() {
             // 任何退出路径都必须把系统 DNS 还回去：
             // 进程没了而网卡还指向 127.0.0.1，整机域名解析会全部失效。
             // 还原是幂等的（快照取出后即为 None），重复触发不会重复执行。
-            if matches!(
-                event,
-                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
-            ) {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
                 let state = app_handle.state::<AppState>();
-                release_dns_takeover(&state.dns_snapshot);
+                match state.server.try_lock() {
+                    Ok(_server) => {
+                        if let Err(error) = sync_dns_takeover(&state.dns_snapshot, false) {
+                            tracing::error!(%error, "退出已取消：还原系统 DNS 失败");
+                            api.prevent_exit();
+                        }
+                    }
+                    Err(_) => {
+                        tracing::warn!("退出已取消：DNS 服务正在切换，请稍后重试");
+                        api.prevent_exit();
+                    }
+                };
             }
         });
 }

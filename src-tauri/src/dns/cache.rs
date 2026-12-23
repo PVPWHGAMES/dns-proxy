@@ -1,6 +1,7 @@
 use lru::LruCache;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use trust_dns_proto::op::Message;
 
@@ -82,7 +83,7 @@ fn clamp_record_ttls(message: &mut Message, cap_secs: u32) {
 /// 缓存条目
 #[derive(Clone)]
 pub struct CacheEntry {
-    pub response: Message,
+    pub response: Arc<Message>,
     pub created_at: Instant,
     pub ttl: Duration,
 }
@@ -104,28 +105,27 @@ pub struct CacheStats {
     pub max_size: usize,
 }
 
+pub const MAX_CACHE_ENTRIES: usize = 100_000;
+
 /// LRU DNS 缓存
 pub struct DnsCache {
     entries: Mutex<LruCache<String, CacheEntry>>,
-    max_size: usize,
+    max_size: AtomicUsize,
     default_ttl: Duration,
-    // 统计信息
-    total_queries: Mutex<u64>,
-    cache_hits: Mutex<u64>,
-    cache_misses: Mutex<u64>,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
 }
 
 impl DnsCache {
     pub fn new(max_size: usize, default_ttl: Duration) -> Self {
-        let capacity =
-            NonZeroUsize::new(max_size.max(1)).unwrap_or(NonZeroUsize::new(1000).unwrap());
+        let max_size = max_size.min(MAX_CACHE_ENTRIES);
+        let capacity = NonZeroUsize::new(max_size.max(1)).unwrap();
         Self {
             entries: Mutex::new(LruCache::new(capacity)),
-            max_size,
+            max_size: AtomicUsize::new(max_size),
             default_ttl,
-            total_queries: Mutex::new(0),
-            cache_hits: Mutex::new(0),
-            cache_misses: Mutex::new(0),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
         }
     }
 
@@ -133,45 +133,31 @@ impl DnsCache {
     ///
     /// 命中时回带的 TTL 会按驻留时间扣减，过期条目直接移除。
     pub fn get(&self, key: &str) -> Option<Message> {
-        // 更新统计
-        {
-            let mut total = self.total_queries.lock().unwrap();
-            *total += 1;
-        }
-
-        let mut entries = self.entries.lock().ok()?;
-
-        let hit = match entries.get(key) {
-            Some(entry) => {
-                let elapsed = entry.created_at.elapsed();
-                if elapsed < entry.ttl {
-                    Some((entry.response.clone(), elapsed))
-                } else {
-                    None
+        let (response, elapsed) = {
+            let mut entries = self.entries.lock().ok()?;
+            if self.max_size.load(Relaxed) == 0 {
+                return None;
+            }
+            match entries.get(key) {
+                Some(entry) => {
+                    let elapsed = entry.created_at.elapsed();
+                    if elapsed >= entry.ttl {
+                        entries.pop(key);
+                        self.cache_misses.fetch_add(1, Relaxed);
+                        return None;
+                    }
+                    self.cache_hits.fetch_add(1, Relaxed);
+                    (Arc::clone(&entry.response), elapsed)
+                }
+                None => {
+                    self.cache_misses.fetch_add(1, Relaxed);
+                    return None;
                 }
             }
-            None => None,
         };
-
-        match hit {
-            Some((mut response, elapsed)) => {
-                {
-                    let mut hits = self.cache_hits.lock().unwrap();
-                    *hits += 1;
-                }
-                apply_elapsed_ttl(&mut response, elapsed.as_secs().min(u32::MAX as u64) as u32);
-                Some(response)
-            }
-            None => {
-                // 过期条目与不存在的 key 都会走到这里，pop 对后者是空操作
-                entries.pop(key);
-                drop(entries);
-
-                let mut misses = self.cache_misses.lock().unwrap();
-                *misses += 1;
-                None
-            }
-        }
+        let mut response = (*response).clone();
+        apply_elapsed_ttl(&mut response, elapsed.as_secs().min(u32::MAX as u64) as u32);
+        Some(response)
     }
 
     /// 存入缓存
@@ -182,12 +168,18 @@ impl DnsCache {
     /// 两者分开：寿命取整条响应的最小 TTL（保证不过期），而回带 TTL 只受配置上限
     /// 约束（保留每条记录自身的权威 TTL）。
     pub fn put(&self, key: String, mut response: Message, lifetime: Duration, ttl_cap: Duration) {
+        if lifetime.is_zero() || self.max_size.load(Relaxed) == 0 {
+            return;
+        }
+        clamp_record_ttls(&mut response, ttl_cap.as_secs().min(u32::MAX as u64) as u32);
         if let Ok(mut entries) = self.entries.lock() {
-            clamp_record_ttls(&mut response, ttl_cap.as_secs().min(u32::MAX as u64) as u32);
+            if self.max_size.load(Relaxed) == 0 {
+                return;
+            }
             entries.put(
                 key,
                 CacheEntry {
-                    response,
+                    response: Arc::new(response),
                     created_at: Instant::now(),
                     ttl: lifetime,
                 },
@@ -204,16 +196,19 @@ impl DnsCache {
     pub fn clear(&self) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.clear();
+            self.cache_hits.store(0, Relaxed);
+            self.cache_misses.store(0, Relaxed);
         }
-        // 重置统计
-        if let Ok(mut total) = self.total_queries.lock() {
-            *total = 0;
-        }
-        if let Ok(mut hits) = self.cache_hits.lock() {
-            *hits = 0;
-        }
-        if let Ok(mut misses) = self.cache_misses.lock() {
-            *misses = 0;
+    }
+
+    pub fn resize(&self, max_size: usize) {
+        let max_size = max_size.min(MAX_CACHE_ENTRIES);
+        if let Ok(mut entries) = self.entries.lock() {
+            if max_size == 0 {
+                entries.clear();
+            }
+            entries.resize(NonZeroUsize::new(max_size.max(1)).unwrap());
+            self.max_size.store(max_size, Relaxed);
         }
     }
 
@@ -224,10 +219,11 @@ impl DnsCache {
 
     /// 获取缓存统计信息
     pub fn get_stats(&self) -> CacheStats {
-        let total = *self.total_queries.lock().unwrap();
-        let hits = *self.cache_hits.lock().unwrap();
-        let misses = *self.cache_misses.lock().unwrap();
-        let current_size = self.size();
+        let entries = self.entries.lock().unwrap_or_else(|error| error.into_inner());
+        let hits = self.cache_hits.load(Relaxed);
+        let misses = self.cache_misses.load(Relaxed);
+        let total = hits.saturating_add(misses);
+        let current_size = entries.len();
 
         let hit_rate = if total > 0 {
             hits as f64 / total as f64
@@ -241,7 +237,7 @@ impl DnsCache {
             cache_misses: misses,
             hit_rate,
             current_size,
-            max_size: self.max_size,
+            max_size: self.max_size.load(Relaxed),
         }
     }
 
@@ -291,6 +287,52 @@ mod tests {
         ));
 
         message
+    }
+
+    #[test]
+    fn zero_capacity_does_not_store_responses() {
+        let cache = DnsCache::new(0, Duration::ZERO);
+        cache.put("k".into(), build_response("test.example", 60), Duration::from_secs(60), Duration::ZERO);
+        assert!(cache.get("k").is_none());
+        assert_eq!(cache.get_stats().current_size, 0);
+    }
+
+    #[test]
+    fn resize_preserves_recent_entries_and_can_reenable_cache() {
+        let cache = DnsCache::new(2, Duration::ZERO);
+        let put = |key: &str| cache.put(key.into(), build_response("test.example", 60), Duration::from_secs(60), Duration::ZERO);
+        put("first");
+        put("second");
+        assert!(cache.get("first").is_some());
+        cache.resize(1);
+        assert_eq!(cache.get_stats().max_size, 1);
+        assert!(cache.get("second").is_none());
+        assert!(cache.get("first").is_some());
+        cache.resize(0);
+        assert!(cache.get("first").is_none());
+        cache.resize(2);
+        put("new");
+        assert!(cache.get("new").is_some());
+    }
+
+    #[test]
+    #[ignore = "手动运行缓存并发基准"]
+    fn cache_hit_benchmark() {
+        let cache = DnsCache::new(1024, Duration::ZERO);
+        let mut response = build_response("test.example", 60);
+        let record = response.answers()[0].clone();
+        for _ in 0..31 {
+            response.add_answer(record.clone());
+        }
+        cache.put("k".into(), response, Duration::from_secs(60), Duration::ZERO);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let cache = &cache;
+                scope.spawn(move || for _ in 0..50_000 { std::hint::black_box(cache.get("k").unwrap()); });
+            }
+        });
+        println!("400000 hits: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
     }
 
     #[test]

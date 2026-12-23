@@ -10,6 +10,8 @@ void api.getConfig().then((config) => applyAppFont(config.app_font)).catch(() =>
   // 配置加载失败时保留 CSS 中的微软雅黑默认值。
 });
 
+document.addEventListener("contextmenu", (event) => event.preventDefault());
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <ErrorBoundary>
